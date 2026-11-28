@@ -525,8 +525,11 @@ type machineSetNodes struct {
 }
 
 type machineSetNode struct {
-	name      string
-	addresses []clusterv1.MachineAddress
+	name string
+	// infrastructureRef is the name of the infrastructure machine of the Machine, which is what
+	// metadataFrom.infrastructureMachine derives its metadata secret name from.
+	infrastructureRef string
+	addresses         []clusterv1.MachineAddress
 }
 
 func (f *machineSetNodes) MachineSetMachines(_ context.Context, _, _ string) ([]clusterv1.Machine, error) {
@@ -537,13 +540,23 @@ func (f *machineSetNodes) MachineSetMachines(_ context.Context, _, _ string) ([]
 	machines := make([]clusterv1.Machine, 0, len(f.machines))
 
 	for _, node := range f.machines {
-		machines = append(machines, clusterv1.Machine{
-			ObjectMeta: metav1.ObjectMeta{Name: node.name, Namespace: "default"},
-			Spec:       clusterv1.MachineSpec{ClusterName: "test-cluster"},
-		})
+		machines = append(machines, nodeMachine(node))
 	}
 
 	return machines, nil
+}
+
+// nodeMachine builds the Machine a machine set node stands for, with the infrastructure reference
+// its infrastructure provider gave it: metadataFrom.infrastructureMachine derives the name of its
+// metadata secret from that reference.
+func nodeMachine(node machineSetNode) clusterv1.Machine {
+	return clusterv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{Name: node.name, Namespace: "default"},
+		Spec: clusterv1.MachineSpec{
+			ClusterName:       "test-cluster",
+			InfrastructureRef: clusterv1.ContractVersionedObjectReference{APIGroup: "infrastructure.cluster.x-k8s.io", Kind: "TalosInfraMachine", Name: node.infrastructureRef},
+		},
+	}
 }
 
 func (f *machineSetNodes) MachineAddresses(_ context.Context, _, name string) ([]clusterv1.MachineAddress, error) {
@@ -689,5 +702,167 @@ func TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun(t *testing.T) {
 		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty(), test.name)
 		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
 		g.Expect(applier.dryRunRuns).To(BeZero(), test.name)
+	}
+}
+
+// metadataTagPatch is the strategic patch of a Metal3/CAPM3 TalosConfigTemplate: the hostname of the
+// machine comes from the metadata of its infrastructure machine and the content of a file from a
+// template variable of the template.
+const metadataTagPatch = "machine:\n  network:\n    hostname: {{ .hostname }}\n  files:\n    - path: /var/inplace/first\n      content: {{ .tag }}\n"
+
+// metadataTemplate builds a TalosConfigTemplate with metadataFrom.infrastructureMachine and
+// templateVariables, so its machine configuration is only known per Machine.
+func metadataTemplate(name string, variables map[string]string) runtime.RawExtension {
+	return talosConfigTemplateRaw(name, map[string]any{
+		"talosVersion":      "v1.14.0",
+		"data":              baseConfig,
+		"metadataFrom":      map[string]any{"infrastructureMachine": map[string]any{}},
+		"strategicPatches":  []string{metadataTagPatch},
+		"templateVariables": variables,
+	})
+}
+
+// TestCanUpdateMachineSetRendersTheMachineConfigurationOfEachMachine checks the Metal3/CAPM3 case a
+// CanUpdateMachineSet request cannot answer from its template alone: metadataFrom.infrastructureMachine
+// makes the machine configuration of a Machine depend on the metadata secret of that Machine's
+// infrastructure machine, which is named after its infrastructure reference. The hook renders the
+// current and the desired configuration of every live Machine of the machine set with that Machine's
+// own metadata, DryRun the rendered configuration against that Machine's node, and patches the
+// template only when every Machine of the set accepts its configuration with mode
+// ApplyConfigurationRequest_NO_REBOOT.
+func TestCanUpdateMachineSetRendersTheMachineConfigurationOfEachMachine(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		name      string
+		machines  []machineSetNode
+		metadata  *fakeMetadata
+		dryRun    int
+		endpoints []string
+		hostnames []string
+	}{
+		{
+			name: "one machine with its metadata",
+			machines: []machineSetNode{
+				{name: "worker-1", infrastructureRef: "infra-worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+			},
+			metadata:  clusterMetadata().withMetadata("infra-worker-1-metadata", "hostname: worker-1\n"),
+			dryRun:    1,
+			endpoints: []string{"10.0.0.5"},
+			hostnames: []string{"worker-1"},
+		},
+		{
+			name: "two machines with different metadata",
+			machines: []machineSetNode{
+				{name: "worker-1", infrastructureRef: "infra-worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+				{name: "worker-2", infrastructureRef: "infra-worker-2", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.6"}}},
+			},
+			metadata: clusterMetadata().
+				withMetadata("infra-worker-1-metadata", "hostname: worker-1\n").
+				withMetadata("infra-worker-2-metadata", "hostname: worker-2\n"),
+			dryRun:    2,
+			endpoints: []string{"10.0.0.5", "10.0.0.6"},
+			hostnames: []string{"worker-1", "worker-2"},
+		},
+	} {
+		applier := newFakeApplier()
+		handler := fakeHandler(applier, &machineSetNodes{fakeMetadata: test.metadata, machines: test.machines})
+
+		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+		handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(
+			workerMachineSet("workers", "v1.33.1", "talosconfig-1"),
+			workerMachineSet("workers", "v1.33.1", "talosconfig-2"),
+			metadataTemplate("talosconfig-1", map[string]string{"tag": "first"}),
+			metadataTemplate("talosconfig-2", map[string]string{"tag": "second"}),
+			infraMachineTemplate("infra-template", "talos-image"),
+		), resp)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.name)
+		g.Expect(resp.Message).To(BeEmpty(), test.name)
+
+		ops := unmarshalPatch(resp.BootstrapConfigTemplatePatch.Patch)
+		g.Expect(ops).To(ContainElement(jsonPatchOp{Op: "replace", Path: "/spec/template/spec/templateVariables", Value: map[string]any{"tag": "second"}}), test.name)
+
+		g.Expect(applier.dryRunRuns).To(Equal(test.dryRun), test.name)
+		g.Expect(applier.endpoints).To(Equal(test.endpoints), test.name)
+
+		for _, hostname := range test.hostnames {
+			g.Expect(applier.dryRunConfigs).To(ContainElement(ContainSubstring("hostname: "+hostname)), test.name)
+			g.Expect(applier.dryRunConfigs).To(ContainElement(ContainSubstring("content: second")), test.name)
+		}
+
+		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
+		g.Expect(resp.InfrastructureMachineTemplatePatch.Patch).To(BeEmpty(), test.name)
+	}
+}
+
+// TestCanUpdateMachineSetRollsOutWhileTheMetadataIsPending checks the two phases of the Metal3/CAPM3
+// bootstrap: the metadata secret an infrastructure machine points at is created after the bootstrap
+// data, so a Machine of the machine set whose metadata secret does not exist yet has a machine
+// configuration nobody knows. The hook then approves no configuration that leaves the templated
+// patches out, and it never answers that the machine configuration does not change: the change is
+// unknown, not absent. Cluster API rolls the machine set out instead.
+func TestCanUpdateMachineSetRollsOutWhileTheMetadataIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		name     string
+		machines []machineSetNode
+		metadata *fakeMetadata
+	}{
+		{
+			name: "the metadata of the only machine is missing",
+			machines: []machineSetNode{
+				{name: "worker-1", infrastructureRef: "infra-worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+			},
+			metadata: clusterMetadata(),
+		},
+		{
+			name: "one machine has its metadata, the other does not",
+			machines: []machineSetNode{
+				{name: "worker-1", infrastructureRef: "infra-worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+				{name: "worker-2", infrastructureRef: "infra-worker-2", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.6"}}},
+			},
+			metadata: clusterMetadata().withMetadata("infra-worker-1-metadata", "hostname: worker-1\n"),
+		},
+	} {
+		current, desired := workerMachineSet("workers", "v1.33.1", "talosconfig-1"), workerMachineSet("workers", "v1.33.1", "talosconfig-2")
+		currentTemplate, desiredTemplate := metadataTemplate("talosconfig-1", map[string]string{"tag": "first"}), metadataTemplate("talosconfig-2", map[string]string{"tag": "second"})
+
+		applier := newFakeApplier()
+		nodes := &machineSetNodes{fakeMetadata: test.metadata, machines: test.machines}
+		handler := fakeHandler(applier, nodes)
+
+		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+		handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(current, desired, currentTemplate, desiredTemplate, infraMachineTemplate("infra-template", "talos-image")), resp)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.name)
+		g.Expect(resp.Message).To(BeEmpty(), test.name)
+		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty(), test.name)
+		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
+
+		// A machine whose metadata is pending has no machine configuration to DryRun, so the hook
+		// never asks its node.
+		for _, node := range test.machines {
+			machineMetadata := test.metadata.secrets[node.infrastructureRef+"-metadata"]
+
+			if machineMetadata == nil {
+				for _, address := range node.addresses {
+					g.Expect(applier.endpoints).NotTo(ContainElement(address.Address), test.name+": the machine "+node.name+" has no machine configuration to DryRun")
+				}
+			}
+
+			plan, err := handler.planInPlaceUpdate(context.Background(), currentTemplate, desiredTemplate, machineOfSet(current, nodeMachine(node)), machineOfSet(desired, nodeMachine(node)))
+			g.Expect(err).ToNot(HaveOccurred(), test.name)
+
+			if machineMetadata != nil {
+				g.Expect(plan.reason).To(BeEmpty(), test.name+": the machine "+node.name+" has its metadata, so its configuration can be updated in place")
+
+				continue
+			}
+
+			g.Expect(plan.reason).NotTo(ContainSubstring("the machine configuration does not change"), test.name+": the metadata of machine "+node.name+" is not available yet")
+			g.Expect(plan.reason).To(ContainSubstring("the metadata of the machine configuration is not available yet"), test.name)
+		}
 	}
 }

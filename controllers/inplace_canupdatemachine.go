@@ -184,7 +184,10 @@ func createCanUpdateMachineRequest(ctx context.Context, c client.Client, machine
 
 // dryRunApply runs a dry-run server-side apply of obj with the field manager of the TalosControlPlane
 // controller, which writes the object the API server would store back into obj. Managed fields are
-// dropped first because the API server rejects a request that carries them.
+// dropped first because the API server rejects a request that carries them. The apply forces
+// ownership, like the dry-runs of KubeadmControlPlane's patch helper: without it the InfraMachine
+// fields another controller owns, such as the infrastructure provider's spec.dataTemplate, make the
+// dry-run fail with a conflict and the Machine is neither updated in place nor rolled out.
 func dryRunApply(ctx context.Context, c client.Client, obj *unstructured.Unstructured) error {
 	if c == nil {
 		return nil
@@ -192,7 +195,7 @@ func dryRunApply(ctx context.Context, c client.Client, obj *unstructured.Unstruc
 
 	obj.SetManagedFields(nil)
 
-	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj), client.DryRunAll, client.FieldOwner(tcpManagerName))
+	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj), client.DryRunAll, client.FieldOwner(tcpManagerName), client.ForceOwnership)
 }
 
 // cleanupMachine mirrors KubeadmControlPlane's cleanupMachine.

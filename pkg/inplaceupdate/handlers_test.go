@@ -67,6 +67,9 @@ type fakeApplier struct {
 	dryRunRuns   int
 	applyRuns    int
 	node         NodeStatus
+	// dryRunConfigs records the machine configuration each DryRun was asked about, so a test can
+	// check which configuration a hook planned for a node.
+	dryRunConfigs []string
 	// refuses stands in for an older Talos release that rejects a configuration in
 	// immediate mode instead of reporting a reboot requirement, e.g. machine/env on
 	// Talos v1.12.
@@ -155,6 +158,7 @@ func (f *fakeApplier) BootstrapManifests(_ context.Context, endpoint string) ([]
 func (f *fakeApplier) DryRun(_ context.Context, endpoint string, config []byte) (ApplyStatus, error) {
 	f.dryRunRuns++
 	f.endpoints = append(f.endpoints, endpoint)
+	f.dryRunConfigs = append(f.dryRunConfigs, string(config))
 
 	if f.refuses != "" {
 		return ApplyStatus{}, errors.New(f.refuses)

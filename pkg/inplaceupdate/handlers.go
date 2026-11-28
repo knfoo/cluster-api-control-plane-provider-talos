@@ -520,8 +520,9 @@ type inPlacePlan struct {
 // spec of the current and the desired bootstrap configuration object of the request, renders the
 // machine configuration the way the bootstrap provider builds it, diffs it and runs the cheap reboot
 // guard. CanUpdateMachine passes the Machines of its request; CanUpdateMachineSet of
-// pkg/inplaceupdate/machineset.go passes the Machine its template describes, whose spec carries the
-// template's Kubernetes version.
+// pkg/inplaceupdate/machineset.go passes a live Machine of the machine set with the Kubernetes
+// version the template describes, or the Machine its template describes when the machine set has no
+// Machines.
 //
 // The machine configuration of a TalosConfig is not its spec: it is the generated or supplied base
 // configuration with the configuration patches and the strategic patches applied, exactly as the
@@ -550,12 +551,12 @@ func (h *Handler) planInPlaceUpdate(
 		return inPlacePlan{reason: "the Talos version changes"}, nil
 	}
 
-	currentConfig, _, err := h.renderMachineConfig(ctx, currentSpec, currentMachine)
+	currentConfig, currentMetadataPending, err := h.renderMachineConfig(ctx, currentSpec, currentMachine)
 	if err != nil {
 		return inPlacePlan{reason: err.Error()}, nil
 	}
 
-	desiredConfig, _, err := h.renderMachineConfig(ctx, desiredSpec, desiredMachine)
+	desiredConfig, desiredMetadataPending, err := h.renderMachineConfig(ctx, desiredSpec, desiredMachine)
 	if err != nil {
 		return inPlacePlan{reason: err.Error()}, nil
 	}
@@ -570,6 +571,13 @@ func (h *Handler) planInPlaceUpdate(
 	}
 
 	if len(ops) == 0 && currentVersion == desiredVersion {
+		// A rendering whose metadata was pending leaves out every strategic patch that still
+		// contains a template expression, so the two configurations only look equal: the change is
+		// not known, and the hook must not claim that the machine configuration does not change.
+		if currentMetadataPending || desiredMetadataPending {
+			return inPlacePlan{reason: "the metadata of the machine configuration is not available yet"}, nil
+		}
+
 		return inPlacePlan{reason: "the machine configuration does not change"}, nil
 	}
 

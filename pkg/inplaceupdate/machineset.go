@@ -14,13 +14,14 @@
 // configuration change Talos can only apply with a reboot - gets no patch, which leaves
 // current and desired different and makes Cluster API roll the MachineSet out.
 //
-// The request carries no Machine objects, so the machine configuration of the rollout is
-// rendered from the MachineSet template spec and the Machines of the machine set are read from
-// the management cluster through the MachineSetNameLabel. The rendered desired configuration is
-// DryRun against a live Machine of the machine set: a change is handled in place only when
-// Talos accepts it with mode ApplyConfigurationRequest_NO_REBOOT, so a node that needs a
-// reboot, or that refuses the configuration in immediate mode, gets no patch and the
-// MachineSet is rolled out.
+// The request carries no Machine objects, so the machine configuration of the rollout is rendered
+// for the live Machines of the machine set, which are read from the management cluster through the
+// MachineSetNameLabel the MachineSet controller puts on every Machine it creates. Each Machine is
+// rendered with its own infrastructure reference and therefore its own metadata secret, the way
+// UpdateMachine renders a Machine, and every Machine of the set is DryRun with its own rendered
+// configuration: the change is handled in place only when every Machine of the set accepts it with
+// mode ApplyConfigurationRequest_NO_REBOOT. A MachineSet without Machines has no node to render or
+// DryRun against and is planned from its template.
 package inplaceupdate
 
 import (
@@ -92,28 +93,113 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	defer cancel()
 
 	// The machine configuration of a MachineSet rollout is the configuration the template renders
-	// for the machines the template describes. A configuration the hooks cannot render is answered
-	// with Success and no patch, which leaves the MachineSet different from its desired state and
-	// makes Cluster API roll it out.
-	plan, err := h.planInPlaceUpdate(ctx, req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate, templateMachine(req.Current.MachineSet), templateMachine(req.Desired.MachineSet))
+	// for the Machines of the machine set. A configuration the hooks cannot render is answered with
+	// Success and no patch, which leaves the MachineSet different from its desired state and makes
+	// Cluster API roll it out.
+	machines, err := h.machineSetMachines(ctx, req)
 	if err != nil {
-		return err
+		return refuse(err.Error())
 	}
 
-	if plan.reason != "" {
-		return refuse(plan.reason)
+	if len(machines) == 0 {
+		// There is no Machine to render the machine configuration for, so the template describes it
+		// and there is no node to ask.
+		plan, err := h.planInPlaceUpdate(ctx, req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate, templateMachine(req.Current.MachineSet), templateMachine(req.Desired.MachineSet))
+		if err != nil {
+			return err
+		}
+
+		if plan.reason != "" {
+			return refuse(plan.reason)
+		}
+
+		return patchMachineSet(h, req, resp, len(plan.ops), plan.versionChange)
 	}
 
-	// The reboot path guard of planInPlaceUpdate is the cheap half; this DryRun against a live
-	// Machine of the machine set is the authoritative one, and it is what decides a change Talos
-	// only applies after a reboot, such as machine/env on Talos v1.12. A failed DryRun is a rollout
-	// reason here rather than a hook failure: no node of the machine set has approved the
-	// configuration.
-	if len(plan.ops) > 0 {
-		if reason := h.machineSetDryRunReason(ctx, req, plan.config); reason != "" {
+	operations, versionChange := 0, false
+
+	for _, machine := range machines {
+		plan, err := h.planInPlaceUpdate(
+			ctx,
+			req.Current.BootstrapConfigTemplate,
+			req.Desired.BootstrapConfigTemplate,
+			machineOfSet(req.Current.MachineSet, machine),
+			machineOfSet(req.Desired.MachineSet, machine),
+		)
+		if err != nil {
+			return err
+		}
+
+		if plan.reason != "" {
+			return refuse(plan.reason)
+		}
+
+		if len(plan.ops) == 0 {
+			versionChange = plan.versionChange
+
+			continue
+		}
+
+		// The reboot path guard of planInPlaceUpdate is the cheap half; this DryRun against the node
+		// of the Machine its configuration was rendered for is the authoritative one, and it is what
+		// decides a change Talos only applies after a reboot, such as machine/env on Talos v1.12. A
+		// Machine whose node cannot be reached, or which does not answer, has not approved the
+		// machine configuration, so no Machine of the set is updated in place.
+		endpoint, applier, err := h.node(ctx, machine)
+		if err != nil {
+			return refuse(fmt.Sprintf("machine %q of the machine set %q cannot be reached for the DryRun of its machine configuration: %v", machine.Name, machineSet, err))
+		}
+
+		reason, err := h.dryRunReason(ctx, applier, endpoint, plan.config)
+		if err != nil {
+			return refuse(fmt.Sprintf("machine %q of the machine set does not answer the DryRun of its machine configuration: %v", machine.Name, err))
+		}
+
+		if reason != "" {
 			return refuse(reason)
 		}
 
+		operations += len(plan.ops)
+		versionChange = plan.versionChange
+	}
+
+	return patchMachineSet(h, req, resp, operations, versionChange)
+}
+
+// machineSetMachines reads the live Machines of the machine set. It returns no Machines and no
+// error when the extension has no reader for them, exactly like the other capabilities of the
+// metadata reader: the machine configuration is then planned from the template, as there is no node
+// to render it for.
+func (h *Handler) machineSetMachines(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest) ([]clusterv1.Machine, error) {
+	machineSet := req.Current.MachineSet.Name
+
+	reader, ok := h.metadata.(MachineSetMachineReader)
+	if !ok {
+		h.log.Info("there is no reader for the machines of the machine set, so its machine configuration is rendered from the template", "machineSet", machineSet)
+
+		return nil, nil
+	}
+
+	machines, err := reader.MachineSetMachines(ctx, req.Current.MachineSet.Namespace, machineSet)
+	if err != nil {
+		return nil, fmt.Errorf("the machines of the machine set %q cannot be read, so its machine configuration cannot be rendered: %v", machineSet, err)
+	}
+
+	if len(machines) == 0 {
+		h.log.Info("the machine set has no machines, so its machine configuration is rendered from the template", "machineSet", machineSet)
+	}
+
+	return machines, nil
+}
+
+// patchMachineSet patches the two objects a MachineSet rollout can be patched into its desired
+// state: the TalosConfigTemplate carrying the machine configuration and the Kubernetes version of
+// the MachineSet template. Talos answers a configuration it can only apply after a boot with a mode
+// other than NO_REBOOT, and an older Talos release refuses an immediate-mode apply outright, for
+// example machine/env on Talos v1.12: such a Machine is DryRun before it is patched, and a machine
+// set with a Machine that never approved the configuration gets no patch at all.
+func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse, operations int, versionChange bool) error {
+	if operations > 0 {
 		patch, err := configPatch(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
 		if err != nil {
 			return err
@@ -125,8 +211,8 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		}
 	}
 
-	if plan.versionChange {
-		patch, err := jsonPatch([]jsonPatchOp{{Op: "replace", Path: "/spec/template/spec/version", Value: desired.Version}})
+	if versionChange {
+		patch, err := jsonPatch([]jsonPatchOp{{Op: "replace", Path: "/spec/template/spec/version", Value: req.Desired.MachineSet.Spec.Template.Spec.Version}})
 		if err != nil {
 			return err
 		}
@@ -137,71 +223,25 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		}
 	}
 
-	h.log.Info("machine set can be updated in place", "machineSet", machineSet, "operations", len(plan.ops), "version", desired.Version)
+	h.log.Info("machine set can be updated in place", "machineSet", req.Current.MachineSet.Name, "operations", operations, "version", req.Desired.MachineSet.Spec.Template.Spec.Version)
 
 	return nil
 }
 
-// machineSetDryRunReason DryRuns the rendered desired machine configuration against the live
-// Machines of the machine set and returns why the MachineSet has to be rolled out, or ""
-// when a node accepts the configuration with mode ApplyConfigurationRequest_NO_REBOOT.
-//
-// Talos answers a configuration it can only apply after a boot with a mode other than
-// NO_REBOOT, and an older Talos release refuses an immediate-mode apply outright, for example
-// machine/env on Talos v1.12. Either answer means the node can never finish the in-place
-// update, so the hook returns no patch and Cluster API rolls the MachineSet out.
-//
-// An in-place update nobody DryRunned is not approved either: when the Machines of the
-// machine set cannot be read, or when none of them can be reached, the hook returns a rollout
-// reason. It falls back to the cheap reboot path guard of planInPlaceUpdate only in the two
-// cases where there is nothing to ask: the reader has no access to the Machines of the
-// machine set, exactly like the other capabilities of the metadata reader, and the machine set
-// has no Machines, so there is no node to update in place.
-func (h *Handler) machineSetDryRunReason(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, config []byte) string {
-	machineSet := req.Current.MachineSet.Name
+// machineOfSet returns a live Machine of a machine set with the Kubernetes version the machine set
+// template describes. The Machine keeps its own name and infrastructure reference, which is what
+// resolves the metadata secret the infrastructure provider (Metal3/CAPM3) wrote for it, so every
+// Machine of the set is rendered with its own metadata.
+func machineOfSet(machineSet clusterv1.MachineSet, machine clusterv1.Machine) clusterv1.Machine {
+	rendered := machine.DeepCopy()
+	rendered.Spec.Version = machineSet.Spec.Template.Spec.Version
 
-	reader, ok := h.metadata.(MachineSetMachineReader)
-	if !ok {
-		h.log.Info("there is no reader for the machines of the machine set, so the machine configuration is not DryRun", "machineSet", machineSet)
-
-		return ""
-	}
-
-	machines, err := reader.MachineSetMachines(ctx, req.Current.MachineSet.Namespace, machineSet)
-	if err != nil {
-		return fmt.Sprintf("the machines of the machine set %q cannot be read, so no node DryRuns the machine configuration: %v", machineSet, err)
-	}
-
-	if len(machines) == 0 {
-		h.log.Info("the machine set has no machines, so there is no node to DryRun the machine configuration", "machineSet", machineSet)
-
-		return ""
-	}
-
-	// The first Machine that can be reached decides: its node is the one that would run the
-	// in-place update of the machine configuration.
-	for _, machine := range machines {
-		endpoint, applier, err := h.node(ctx, machine)
-		if err != nil {
-			h.log.Info("a machine of the machine set cannot be reached for the DryRun of the machine configuration", "machine", machine.Name, "error", err.Error())
-
-			continue
-		}
-
-		reason, err := h.dryRunReason(ctx, applier, endpoint, config)
-		if err != nil {
-			return fmt.Sprintf("machine %q of the machine set does not answer the DryRun of the machine configuration: %v", machine.Name, err)
-		}
-
-		return reason
-	}
-
-	return fmt.Sprintf("no machine of the machine set %q can be reached, so the machine configuration is not DryRun", machineSet)
+	return *rendered
 }
 
-// templateMachine builds the Machine a MachineSet template describes. CanUpdateMachineSet
-// carries no Machine objects, so the machine configuration of the rollout is rendered from
-// the template spec.
+// templateMachine builds the Machine a MachineSet template describes. It is only used for a
+// MachineSet with no Machines: CanUpdateMachineSet carries no Machine objects, so the machine
+// configuration of such a rollout is rendered from the template spec.
 func templateMachine(machineSet clusterv1.MachineSet) clusterv1.Machine {
 	return clusterv1.Machine{
 		ObjectMeta: metav1.ObjectMeta{

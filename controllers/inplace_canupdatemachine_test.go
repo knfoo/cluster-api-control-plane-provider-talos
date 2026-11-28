@@ -12,8 +12,11 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/pkg/errors"
 	cabptv1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1alpha3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilfeature "k8s.io/component-base/featuregate/testing"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimecatalog "sigs.k8s.io/cluster-api/api/runtime/catalog"
@@ -165,7 +168,7 @@ func TestCanUpdateMachineIgnoresFieldsTheMachineControllerWrites(t *testing.T) {
 		RuntimeClient: &hookRuntimeClient{
 			handlers: []string{"talos-update.canupdatemachine"},
 			response: runtimehooksv1.CanUpdateMachineResponse{
-				BootstrapConfigPatch: jsonPatch(`[{"op":"replace","path":"/spec/data","value":"desired-machine-config"}]`),
+				BootstrapConfigPatch:       jsonPatch(`[{"op":"replace","path":"/spec/data","value":"desired-machine-config"}]`),
 				InfrastructureMachinePatch: jsonPatch(`[{"op":"replace","path":"/spec/image","value":"image-desired"},{"op":"remove","path":"/spec/instanceID"}]`),
 			},
 		},
@@ -214,15 +217,15 @@ func TestCanUpdateMachineHookCall(t *testing.T) {
 			wantCalls:            1,
 		},
 		{
-			name: "Return true when the objects are already equal and the extension returns no patch",
-			response: runtimehooksv1.CanUpdateMachineResponse{},
+			name:                 "Return true when the objects are already equal and the extension returns no patch",
+			response:             runtimehooksv1.CanUpdateMachineResponse{},
 			wantCanUpdateMachine: true,
 			wantCalls:            1,
-			alreadyEqual:       true,
+			alreadyEqual:         true,
 		},
 		{
-			name: "Return false when the extension returns no patch and the objects differ",
-			response: runtimehooksv1.CanUpdateMachineResponse{},
+			name:                 "Return false when the extension returns no patch and the objects differ",
+			response:             runtimehooksv1.CanUpdateMachineResponse{},
 			wantCanUpdateMachine: false,
 			wantCalls:            1,
 		},
@@ -386,6 +389,75 @@ func TestCanUpdateMachineInfraMachineProviderWrittenFields(t *testing.T) {
 	g.Expect(canUpdateMachine).To(BeTrue())
 	g.Expect(r.RuntimeClient.(*hookRuntimeClient).callExtensionCalls).To(Equal(1))
 }
+
+// applyConflictClient stands in for the API server's server-side apply: an apply that does not
+// force ownership conflicts with the field manager that wrote the field it touches, exactly like an
+// InfraMachine whose spec.dataTemplate belongs to CAPM3's manager.
+type applyConflictClient struct {
+	client.Client
+}
+
+func (c *applyConflictClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+	options := (&client.ApplyOptions{}).ApplyOptions(opts)
+
+	if options.Force == nil || !*options.Force {
+		return apierrors.NewConflict(
+			schema.GroupResource{Group: "infrastructure.cluster.x-k8s.io", Resource: "talosinfrachines"},
+			"infra-machine-current",
+			errors.New(`Apply failed with 1 conflict: conflict with "cluster-api-provider-metal3-manager" using infrastructure.cluster.x-k8s.io/v1beta2: .spec.dataTemplate`),
+		)
+	}
+
+	return c.Client.Apply(ctx, obj, opts...)
+}
+
+// TestCanUpdateMachineDryRunForcesOwnershipOnTheInfraMachine covers a Metal3/CAPM3 Machine: the
+// infrastructure provider owns fields of the InfraMachine it wrote, such as spec.dataTemplate, and an
+// InfraMachine dry-run apply without force ownership fails with a conflict, which turns the
+// CanUpdateMachine request into an error and leaves the Machine neither updated in place nor rolled
+// out. KubeadmControlPlane dry-runs the InfraMachine with force ownership, and so does this provider.
+func TestCanUpdateMachineDryRunForcesOwnershipOnTheInfraMachine(t *testing.T) {
+	g := NewWithT(t)
+
+	utilfeature.SetFeatureGateDuringTest(t, feature.Gates, feature.InPlaceUpdates, true)
+
+	result := testUpToDateResult()
+
+	// The InfraMachine as the infrastructure provider holds it: spec.dataTemplate is written by
+	// CAPM3's manager, and the InfraMachine computed from the TalosControlPlane template of the same
+	// control plane does not carry it.
+	result.CurrentInfraMachine.Object["spec"].(map[string]any)["dataTemplate"] = map[string]any{"name": "metal3-data-0"}
+	result.DesiredInfraMachine.Object["spec"] = map[string]any{"image": "image-current"}
+
+	c := &applyConflictClient{Client: fake.NewClientBuilder().WithObjects(result.CurrentInfraMachine.DeepCopy()).Build()}
+
+	// The stand-in rejects exactly the apply the dry-run would have made without force ownership.
+	g.Expect(c.Apply(context.Background(), client.ApplyConfigurationFromUnstructured(result.CurrentInfraMachine.DeepCopy()), client.DryRunAll, client.FieldOwner(tcpManagerName))).ToNot(Succeed())
+
+	reason, req, err := createCanUpdateMachineRequest(context.Background(), c, testCurrentMachine(), result)
+	g.Expect(err).ToNot(HaveOccurred(), "the dry-run apply of the InfraMachine has to force ownership")
+	g.Expect(reason).To(BeEmpty())
+
+	var desiredInfra map[string]any
+	g.Expect(json.Unmarshal(req.Desired.InfrastructureMachine.Raw, &desiredInfra)).To(Succeed())
+	g.Expect(desiredInfra["spec"].(map[string]any)["dataTemplate"]).To(Equal(map[string]any{"name": "metal3-data-0"}), "the dry-run carries the field the infrastructure provider wrote to both sides of the diff")
+
+	r := &TalosControlPlaneReconciler{
+		Client: c,
+		RuntimeClient: &hookRuntimeClient{
+			handlers: []string{"talos-update.canupdatemachine"},
+			response: runtimehooksv1.CanUpdateMachineResponse{
+				BootstrapConfigPatch: jsonPatch(`[{"op":"replace","path":"/spec/data","value":"desired-machine-config"}]`),
+			},
+		},
+	}
+
+	canUpdateMachine, err := r.canUpdateMachine(context.Background(), testCurrentMachine(), result)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(canUpdateMachine).To(BeTrue())
+	g.Expect(r.RuntimeClient.(*hookRuntimeClient).callExtensionCalls).To(Equal(1))
+}
+
 // TestCanUpdateMachineRequestIsCleanedUp checks that the request carries only the GVK, metadata and
 // spec of the objects, the cleanup KubeadmControlPlane applies before calling the hook.
 func TestCanUpdateMachineRequestIsCleanedUp(t *testing.T) {
