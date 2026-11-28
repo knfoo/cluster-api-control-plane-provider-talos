@@ -53,6 +53,19 @@ func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 			return ctrl.Result{}, errors.Wrap(err, "failed to pick Control Plane Machine to scale down")
 		}
 
+		// KubeadmControlPlane runs its preflight checks before every in-place update: it waits while the
+		// control plane is unstable, and scales down the picked Machine when only that Machine fails the
+		// checks. CACPPT uses the checks it already runs before deleting a control-plane Machine.
+		wait, stable := r.controlPlaneChecks(ctx, tcp, controlPlane)
+		if !stable {
+			if _, stable := r.controlPlaneChecks(ctx, tcp, controlPlane, deleteMachine); stable {
+				// Only the picked Machine fails the checks, so it is removed instead of updated in place.
+				return r.scaleDownControlPlane(ctx, cluster, tcp, controlPlane, collections.Machines{deleteMachine.Name: deleteMachine})
+			}
+
+			return wait, nil
+		}
+
 		machineUpToDateResult, err := controlPlane.inPlaceUpdateResult(deleteMachine)
 		if err != nil {
 			return ctrl.Result{}, errors.Wrapf(err, "failed to compute the in-place update for Machine %s", klog.KObj(deleteMachine))
