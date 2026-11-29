@@ -12,8 +12,11 @@ import (
 	"github.com/cosi-project/runtime/pkg/resource"
 	"github.com/cosi-project/runtime/pkg/state"
 	. "github.com/onsi/gomega"
+	"github.com/pkg/errors"
 	"github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 // nodeState stands in for the COSI state of one Talos node. It answers the reads of
@@ -194,4 +197,62 @@ func TestNodeStatusRequiresAnEndpoint(t *testing.T) {
 
 	_, err := NewTalosApplier(nil).NodeStatus(context.Background(), "")
 	g.Expect(err).NotTo(BeNil())
+}
+
+// Talos before v1.14 answers a request with mode ApplyConfigurationRequest_NO_REBOOT for a change
+// it cannot apply without booting the node with gRPC status InvalidArgument and the message "this
+// config change can't be applied in immediate mode", not with a mode. The applier reads it the same
+// way a reboot mode reported by a newer node is read, so the hooks roll the machine out instead of
+// failing, and a wrapped refusal is still recognised.
+func TestApplyStatusOfATalosImmediateModeRefusal(t *testing.T) {
+	g := NewWithT(t)
+
+	refusal := grpcstatus.Error(grpccodes.InvalidArgument, "this config change can't be applied in immediate mode")
+
+	for _, err := range []error{
+		refusal,
+		errors.Wrap(refusal, "applying configuration to Talos node \"10.0.0.5\""),
+		errors.New("the machine configuration requires a reboot"),
+	} {
+		apply, ok := applyStatusFromError(err)
+		g.Expect(ok).To(BeTrue())
+		g.Expect(apply.RebootRequired).To(BeTrue())
+		g.Expect(apply.NoChanges).To(BeFalse())
+		g.Expect(apply.Details).NotTo(BeEmpty())
+	}
+
+	refusalStatus, ok := applyStatusFromError(refusal)
+	g.Expect(ok).To(BeTrue())
+	g.Expect(refusalStatus.Details).To(ContainSubstring("this config change can't be applied in immediate mode"))
+}
+
+// Only Talos' refusal of a change that needs a reboot is a reboot requirement: a configuration
+// Talos rejects for another reason, a node that cannot be reached and an unrelated error stay
+// errors, so the hooks do not turn a failed call into a decision about the machine.
+func TestApplyStatusKeepsOtherApplyConfigurationErrorsAsErrors(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, err := range []error{
+		grpcstatus.Error(grpccodes.InvalidArgument, "the machine configuration is invalid: unknown key machine/swap"),
+		grpcstatus.Error(grpccodes.Unavailable, "connection refused"),
+		grpcstatus.Error(grpccodes.PermissionDenied, "the client certificate is not valid"),
+		errors.New("context deadline exceeded while connecting to Talos node \"10.0.0.5\""),
+	} {
+		apply, ok := applyStatusFromError(err)
+		g.Expect(ok).To(BeFalse())
+		g.Expect(apply).To(Equal(ApplyStatus{}))
+	}
+}
+
+// A node the applier cannot reach is an error for both the DryRun and the Apply.
+func TestDryRunOfAnUnreachableNodeIsAnError(t *testing.T) {
+	g := NewWithT(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultRequestTimeout)
+	defer cancel()
+
+	apply, err := NewTalosApplier(nil).DryRun(ctx, "127.0.0.1:30000", []byte("version: v1alpha1\nmachine:\n  install: ghcr.io/siderolabs/installer:v1.12.12\n"))
+	g.Expect(err).NotTo(BeNil())
+	g.Expect(err.Error()).To(ContainSubstring("127.0.0.1:30000"))
+	g.Expect(apply).To(Equal(ApplyStatus{}))
 }

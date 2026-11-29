@@ -20,6 +20,8 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
 	"github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -255,6 +257,28 @@ func componentConfig[T meta.ResourceWithRD](ctx context.Context, reader state.Co
 	return config, err
 }
 
+// applyStatusFromError classifies a failed ApplyConfiguration call. Talos before v1.14 answers a
+// request with mode ApplyConfigurationRequest_NO_REBOOT for a change it cannot apply without
+// booting the node with gRPC status InvalidArgument and the message "this config change can't be
+// applied in immediate mode", not with a mode. That is the node refusing to apply the change
+// without a reboot, the same answer a newer node reports through the mode of its response, so it
+// is a reboot requirement and not a failure of the call. Only Talos' own refusal is read this way:
+// a node that cannot be reached or a configuration Talos rejects for another reason stays an error,
+// which the hooks report and Cluster API retries.
+func applyStatusFromError(err error) (ApplyStatus, bool) {
+	message := err.Error()
+
+	if grpcstatus.Code(err) == grpccodes.InvalidArgument && strings.Contains(strings.ToLower(message), "immediate mode") {
+		return ApplyStatus{RebootRequired: true, Details: message}, true
+	}
+
+	if strings.Contains(strings.ToLower(message), "reboot") {
+		return ApplyStatus{RebootRequired: true, Details: message}, true
+	}
+
+	return ApplyStatus{}, false
+}
+
 func (a *TalosApplier) request(ctx context.Context, endpoint string, config []byte, dryRun bool) (ApplyStatus, error) {
 	if endpoint == "" {
 		return ApplyStatus{}, errors.New("no Talos endpoint for the machine")
@@ -273,8 +297,8 @@ func (a *TalosApplier) request(ctx context.Context, endpoint string, config []by
 
 	response, err := client.ApplyConfiguration(talosclient.WithNodes(ctx, endpoint), applyConfigurationRequest(config, dryRun))
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "reboot") {
-			return ApplyStatus{RebootRequired: true, Details: err.Error()}, nil
+		if refusal, ok := applyStatusFromError(err); ok {
+			return refusal, nil
 		}
 
 		return ApplyStatus{}, errors.Wrapf(err, "applying configuration to Talos node %q", endpoint)

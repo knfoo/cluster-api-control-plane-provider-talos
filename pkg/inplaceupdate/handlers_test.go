@@ -15,6 +15,8 @@ import (
 	"github.com/go-logr/logr"
 	. "github.com/onsi/gomega"
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -74,6 +76,11 @@ type fakeApplier struct {
 	// immediate mode instead of reporting a reboot requirement, e.g. machine/env on
 	// Talos v1.12.
 	refuses string
+	// immediateRefusal makes the node answer the ApplyConfiguration request the way Talos
+	// before v1.14 does: the request fails with gRPC status InvalidArgument and the message
+	// "this config change can't be applied in immediate mode". The fake reports it through the
+	// same classification the Talos applier uses, so the hook sees what the node answered.
+	immediateRefusal bool
 	// nodes lets a test give a node of its own to each Talos endpoint, so the control
 	// plane peers a manifest sync has to wait for can lag behind the machine being
 	// updated.
@@ -162,6 +169,16 @@ func (f *fakeApplier) DryRun(_ context.Context, endpoint string, config []byte) 
 
 	if f.refuses != "" {
 		return ApplyStatus{}, errors.New(f.refuses)
+	}
+
+	if f.immediateRefusal {
+		refusal := grpcstatus.Error(grpccodes.InvalidArgument, "this config change can't be applied in immediate mode")
+
+		if apply, ok := applyStatusFromError(refusal); ok {
+			return apply, nil
+		}
+
+		return ApplyStatus{}, refusal
 	}
 
 	return f.status(endpoint, config), nil
@@ -469,6 +486,37 @@ func TestCanUpdateMachineNoPatchWhenDryRunNeedsReboot(t *testing.T) {
 	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(resp.BootstrapConfigPatch.Patch).To(BeEmpty())
 	g.Expect(applier.dryRunRuns).To(Equal(1))
+}
+
+// TestCanUpdateMachineRollsOutOnImmediateModeRefusal checks the hook's answer to Talos before
+// v1.14, which does not report a mode for a change it cannot apply without booting the node but
+// fails the ApplyConfiguration request with gRPC status InvalidArgument. The refusal is a reboot
+// requirement, so the hook gives a rollout reason and Success rather than a hook failure: Cluster
+// API rolls the machine out and the control plane controller does not retry the hook on every
+// reconcile without the machine ever being updated or rolled out.
+func TestCanUpdateMachineRollsOutOnImmediateModeRefusal(t *testing.T) {
+	g := NewWithT(t)
+	applier := newFakeApplier()
+	applier.immediateRefusal = true
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(),
+		canUpdateRequest(talosConfig("talosconfig-1", baseConfig), talosConfig("talosconfig-1", changedConfig), "talos-image", "v1.33.1", "v1.33.1"),
+		resp,
+	)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.Message).To(BeEmpty())
+	g.Expect(resp.BootstrapConfigPatch.Patch).To(BeEmpty())
+	g.Expect(resp.MachinePatch.Patch).To(BeEmpty())
+	g.Expect(applier.dryRunRuns).To(Equal(1))
+	g.Expect(applier.applyRuns).To(BeZero())
+
+	reason, err := handler.dryRunReason(context.Background(), applier, "10.0.0.5", []byte(changedConfig))
+	g.Expect(err).To(BeNil())
+	g.Expect(reason).To(ContainSubstring("reboot"))
+	g.Expect(reason).To(ContainSubstring("this config change can't be applied in immediate mode"))
 }
 
 // TestCanUpdateMachineNoPatchForRolloutChanges checks the changes the owner keeps as
