@@ -85,6 +85,10 @@ type fakeApplier struct {
 	// plane peers a manifest sync has to wait for can lag behind the machine being
 	// updated.
 	nodes map[string]NodeStatus
+	// coreDNS is the CoreDNS image Talos renders next to kube-proxy in the bootstrap
+	// manifests, so a test can watch the order in which a sync applies the manifests. An
+	// empty coreDNS means the node renders no CoreDNS manifest.
+	coreDNS string
 }
 
 func newFakeApplier() *fakeApplier {
@@ -139,7 +143,7 @@ func (f *fakeApplier) BootstrapManifests(_ context.Context, endpoint string) ([]
 		return nil, nil
 	}
 
-	return []*unstructured.Unstructured{
+	manifests := []*unstructured.Unstructured{
 		{
 			Object: map[string]any{
 				"apiVersion": "apps/v1",
@@ -159,7 +163,31 @@ func (f *fakeApplier) BootstrapManifests(_ context.Context, endpoint string) ([]
 				},
 			},
 		},
-	}, nil
+	}
+
+	if f.coreDNS != "" {
+		manifests = append(manifests, &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]any{
+					"name":      "coredns",
+					"namespace": "kube-system",
+				},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{
+								map[string]any{"name": "coredns", "image": f.coreDNS},
+							},
+						},
+					},
+				},
+			},
+		})
+	}
+
+	return manifests, nil
 }
 
 func (f *fakeApplier) DryRun(_ context.Context, endpoint string, config []byte) (ApplyStatus, error) {
@@ -736,7 +764,334 @@ func TestUpdateMachineKubernetesVersionStages(t *testing.T) {
 	g.Expect(applied).To(ContainSubstring("kubelet:v1.34.0"))
 }
 
-// TestCanUpdateMachineIgnoresBootstrapMetadataWrittenByTheMachineController covers the
+// machineWithUpdatingCondition is a Machine the Machine controller marks as being updated in
+// place. message is the last thing Cluster API wrote into the condition: the progress report of
+// the hook while the update runs, or the message it replaces it with after a hook call failed.
+// The manifest sync decides from the kube-proxy DaemonSet of the workload cluster instead, which
+// is what TestUpdateMachineSyncsAgainAfterAFailedHookCall checks.
+func machineWithUpdatingCondition(name, version, message string) clusterv1.Machine {
+	machine := machine(name, version)
+	machine.Status = clusterv1.MachineStatus{
+		Conditions: []metav1.Condition{
+			{
+				Type:               clusterv1.MachineUpdatingCondition,
+				Status:             metav1.ConditionTrue,
+				Reason:             clusterv1.MachineInPlaceUpdatingReason,
+				Message:            message,
+				LastTransitionTime: metav1.Now(),
+			},
+		},
+	}
+
+	return machine
+}
+
+// TestUpdateMachineConfigOnlyDoesNotSyncBootstrapManifests checks that a machine configuration
+// change at the same Kubernetes version does not sync the bootstrap manifests, even when the
+// hook is called again and the node already has the configuration applied.
+func TestUpdateMachineConfigOnlyDoesNotSyncBootstrapManifests(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+
+	// The workload cluster runs the Kubernetes version of the Machine, so no manifest of a new
+	// version has to be synced to it.
+	syncer := &recordingSyncer{proxyImage: "registry.k8s.io/kube-proxy:v1.33.1"}
+	reader := &syncReader{
+		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.33.1")},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	}
+
+	handler := fakeHandler(applier, reader)
+	handler.manifestSyncer = syncer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(syncer.calls).To(BeZero())
+
+	applied := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, applied)
+
+	g.Expect(applied.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(applied.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(BeZero())
+	g.Expect(applier.applyRuns).To(Equal(1))
+}
+
+// TestUpdateMachineSyncsBootstrapManifestsForAKubernetesVersionChange checks that an update that
+// changes the Kubernetes version of a control-plane Machine syncs the bootstrap manifests to the
+// workload cluster once the node's components reached the target version, and that the Machine is
+// reported done only after the synced manifests reconciled.
+func TestUpdateMachineSyncsBootstrapManifestsForAKubernetesVersionChange(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+
+	syncer := &recordingSyncer{err: errManifestsNotReconciled}
+	reader := &syncReader{
+		machines: []clusterv1.Machine{
+			machine("control-plane-1", "v1.34.0"),
+		},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	}
+
+	handler := fakeHandler(applier, reader)
+	handler.manifestSyncer = syncer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.34.0"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	for range kubernetesComponents {
+		resp := &runtimehooksv1.UpdateMachineResponse{}
+		handler.UpdateMachine(context.Background(), request, resp)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+		g.Expect(resp.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+		g.Expect(syncer.calls).To(BeZero())
+	}
+
+	pending := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, pending)
+
+	g.Expect(pending.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(pending.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(syncer.calls).To(Equal(1))
+
+	syncer.err = nil
+
+	done := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, done)
+
+	g.Expect(done.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(done.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(2))
+
+	again := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, again)
+
+	g.Expect(again.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(again.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(2))
+}
+
+// TestUpdateMachineSyncsAgainAfterAFailedHookCall covers the hook call that fails after the node
+// staged its last Kubernetes component but before the bootstrap manifests were synced - the
+// workload cluster was not reachable yet, for example. Cluster API reports the failure in the
+// Machine's Updating condition, replacing the progress message of the hook, so the next call finds
+// no trace of the upgrade in the Machine. The kube-proxy DaemonSet of the workload cluster still
+// runs the old version, which is the state a failed call cannot overwrite, so the retry syncs the
+// manifests and completes the update.
+func TestUpdateMachineSyncsAgainAfterAFailedHookCall(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+
+	syncer := &recordingSyncer{err: errors.New("the workload cluster is unreachable")}
+	reader := &syncReader{
+		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.34.0")},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	}
+
+	handler := fakeHandler(applier, reader)
+	handler.manifestSyncer = syncer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.34.0"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	for range kubernetesComponents {
+		handler.UpdateMachine(context.Background(), request, &runtimehooksv1.UpdateMachineResponse{})
+	}
+
+	g.Expect(componentsAtTarget(applier.node, "v1.34.0")).To(BeTrue())
+
+	failed := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, failed)
+
+	g.Expect(failed.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(failed.Message).To(ContainSubstring("the workload cluster is unreachable"))
+
+	// The Machine controller writes its own message into the Updating condition of the Machine
+	// after a failing hook call, and the hook is called again with that Machine.
+	reader.machines[0] = machineWithUpdatingCondition(
+		"control-plane-1",
+		"v1.34.0",
+		"UpdateMachine hook failed: please check controller logs for errors",
+	)
+
+	syncer.err = nil
+
+	retried := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, retried)
+
+	g.Expect(retried.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(retried.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(2), "the failed hook call did not make the retry skip the sync")
+	g.Expect(syncer.proxyImage).To(Equal("registry.k8s.io/kube-proxy:v1.34.0"))
+}
+
+// TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy covers a workload cluster
+// that runs no kube-proxy DaemonSet, because its CNI replaces the proxy. Reading the DaemonSet
+// is not an error there: the manifests give no Kubernetes version to compare against, so the
+// hook syncs them the way it did before the decision existed, instead of failing the update.
+func TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+
+	// An empty proxyImage stands for a cluster whose kube-proxy DaemonSet does not exist.
+	syncer := &recordingSyncer{}
+	reader := &syncReader{
+		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.33.1")},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	}
+
+	handler := fakeHandler(applier, reader)
+	handler.manifestSyncer = syncer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	for range kubernetesComponents {
+		handler.UpdateMachine(context.Background(), request, &runtimehooksv1.UpdateMachineResponse{})
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), "a cluster without kube-proxy does not fail the hook")
+	g.Expect(first.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(1), "the hook syncs the manifests as the seed did")
+
+	// The sync put the kube-proxy DaemonSet in the cluster, so the next call finds the marker at
+	// the target version and leaves the manifests alone.
+	again := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, again)
+
+	g.Expect(again.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(again.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(1))
+}
+
+// partialSyncer stands in for a sync that reaches the workload cluster but stops on one of the
+// manifests. It records every manifest it managed to apply and reports the kube-proxy image of
+// the cluster afterwards, which is the version the next hook call reads.
+type partialSyncer struct {
+	calls      int
+	manifests  []*unstructured.Unstructured
+	applied    []string
+	proxyImage string
+	failOn     string
+	err        error
+}
+
+func (s *partialSyncer) KubernetesVersion(_ context.Context, _ []byte) (string, error) {
+	return s.proxyImage, nil
+}
+
+func (s *partialSyncer) SyncManifests(_ context.Context, _ []byte, objects []*unstructured.Unstructured, _ string) error {
+	s.calls++
+	s.manifests = objects
+
+	for _, object := range objects {
+		if object.GetName() == s.failOn {
+			return s.err
+		}
+
+		s.applied = append(s.applied, object.GetName())
+
+		if image := kubeProxyImage([]*unstructured.Unstructured{object}); image != "" {
+			s.proxyImage = image
+		}
+	}
+
+	return nil
+}
+
+// TestUpdateMachineSyncsAgainAfterAPartiallyAppliedSync covers the sync that applied some of the
+// bootstrap manifests and then failed on another one. The kube-proxy DaemonSet is the last
+// manifest the hook applies, so a sync that stops earlier leaves its image at the old version
+// and the retry syncs again rather than finishing the update with half of the manifests applied.
+func TestUpdateMachineSyncsAgainAfterAPartiallyAppliedSync(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+	applier.coreDNS = "registry.k8s.io/coredns/coredns:v1.10.1"
+
+	syncer := &partialSyncer{
+		failOn: "coredns",
+		err:    errors.New("the coredns Deployment of the workload cluster is not reachable"),
+	}
+	reader := &syncReader{
+		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.34.0")},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	}
+
+	handler := fakeHandler(applier, reader)
+	handler.manifestSyncer = syncer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.34.0"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	for range kubernetesComponents {
+		handler.UpdateMachine(context.Background(), request, &runtimehooksv1.UpdateMachineResponse{})
+	}
+
+	failed := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, failed)
+
+	g.Expect(failed.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(failed.Message).To(ContainSubstring("the coredns Deployment of the workload cluster is not reachable"))
+	g.Expect(syncer.manifests[len(syncer.manifests)-1].GetName()).To(Equal("kube-proxy"), "the hook applies kube-proxy last, so a failed sync cannot leave its image at the target version")
+	g.Expect(syncer.proxyImage).To(BeEmpty(), "the failed sync did not reach kube-proxy")
+
+	syncer.failOn = ""
+	syncer.err = nil
+
+	retried := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, retried)
+
+	g.Expect(retried.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(retried.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(2), "the partially applied sync did not make the retry skip the sync")
+	g.Expect(syncer.proxyImage).To(Equal("registry.k8s.io/kube-proxy:v1.34.0"))
+}
+
 // e2e case: the current Machine carries spec.bootstrap.dataSecretName written by the
 // Machine controller, the desired Machine carries only the ConfigRef, and the TalosConfig
 // changed. That is the normal in-place case, so the handler must not answer "the bootstrap

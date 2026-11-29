@@ -22,14 +22,18 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
+	"github.com/siderolabs/go-kubernetes/kubernetes"
 	"github.com/siderolabs/go-kubernetes/kubernetes/manifests"
 	"github.com/siderolabs/go-kubernetes/kubernetes/ssa"
 	"github.com/siderolabs/go-kubernetes/kubernetes/ssa/cli"
 	apimachine "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	"github.com/siderolabs/talos/pkg/machinery/compatibility"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -41,6 +45,11 @@ const (
 	// request open for minutes.
 	manifestSyncWaitInterval = 2 * time.Second
 	manifestSyncWaitTimeout  = 10 * time.Second
+
+	// kubeProxyNamespace and kubeProxyDaemonSetName name the DaemonSet the bootstrap manifests
+	// manage in every Kubernetes cluster Talos bootstraps.
+	kubeProxyNamespace     = "kube-system"
+	kubeProxyDaemonSetName = "kube-proxy"
 )
 
 // errManifestsNotReconciled reports bootstrap manifests that were applied but are not
@@ -52,6 +61,16 @@ var errManifestsNotReconciled = errors.New("the synced bootstrap manifests are n
 // cluster. It is a seam: the extension runs it against the real cluster, a unit test runs it
 // against a recorder.
 type ManifestSyncer interface {
+	// KubernetesVersion reports the Kubernetes version the kube-proxy DaemonSet of the
+	// workload cluster runs, as an image reference such as
+	// "registry.k8s.io/kube-proxy:v1.34.0". kube-proxy is one of the bootstrap manifests, so
+	// its image is the Kubernetes version those manifests last synced. The hook decides from
+	// it whether an update changes the Kubernetes version: neither a failed hook call nor a
+	// restart of the manager can change it. A cluster that runs no kube-proxy - a CNI that
+	// replaces it or a disabled proxy - is reported as an empty image and not as an error, so
+	// the hook keeps syncing the manifests the way it did before this decision existed.
+	KubernetesVersion(ctx context.Context, kubeconfig []byte) (string, error)
+
 	// SyncManifests applies objects, read from the COSI state of a control-plane node, to
 	// the Kubernetes cluster described by kubeconfig. talosVersion is the Talos version of
 	// the machine whose manifests are synced; it decides whether the server-side-apply
@@ -69,6 +88,53 @@ type kubeManifestSyncer struct {
 	log logr.Logger
 }
 
+// restConfig builds the client configuration of the workload cluster from the kubeconfig
+// Cluster API stores in the secret named <cluster>-kubeconfig.
+func workloadClusterConfig(kubeconfig []byte) (*rest.Config, error) {
+	clientConfig, err := clientcmd.NewClientConfigFromBytes(kubeconfig)
+	if err != nil {
+		return nil, errors.Wrap(err, "decoding the kubeconfig of the workload cluster")
+	}
+
+	config, err := clientConfig.ClientConfig()
+	if err != nil {
+		return nil, errors.Wrap(err, "building the client for the workload cluster")
+	}
+
+	return config, nil
+}
+
+// KubernetesVersion reads the image of the kube-proxy DaemonSet from the workload cluster.
+func (s *kubeManifestSyncer) KubernetesVersion(ctx context.Context, kubeconfig []byte) (string, error) {
+	restConfig, err := workloadClusterConfig(kubeconfig)
+	if err != nil {
+		return "", err
+	}
+
+	client, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return "", errors.Wrap(err, "creating the client for the workload cluster")
+	}
+
+	defer client.Close()
+
+	daemonSet, err := client.AppsV1().DaemonSets(kubeProxyNamespace).Get(ctx, kubeProxyDaemonSetName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+
+		return "", errors.Wrapf(err, "reading the %s DaemonSet of the workload cluster", kubeProxyDaemonSetName)
+	}
+
+	containers := daemonSet.Spec.Template.Spec.Containers
+	if len(containers) == 0 {
+		return "", errors.Errorf("the %s DaemonSet of the workload cluster has no container", kubeProxyDaemonSetName)
+	}
+
+	return containers[0].Image, nil
+}
+
 // SyncManifests mirrors PerformManifestsSync of talosctl upgrade-k8s: the manifests are
 // read from the node (pkg/inplaceupdate/talos.go), the sync chooses SSA or the legacy path
 // by the Talos version, and both paths apply the objects idempotently.
@@ -77,14 +143,9 @@ func (s *kubeManifestSyncer) SyncManifests(ctx context.Context, kubeconfig []byt
 		return nil
 	}
 
-	clientConfig, err := clientcmd.NewClientConfigFromBytes(kubeconfig)
+	restConfig, err := workloadClusterConfig(kubeconfig)
 	if err != nil {
-		return errors.Wrap(err, "decoding the kubeconfig of the workload cluster")
-	}
-
-	restConfig, err := clientConfig.ClientConfig()
-	if err != nil {
-		return errors.Wrap(err, "building the client for the workload cluster")
+		return err
 	}
 
 	logFunc := func(format string, args ...any) {

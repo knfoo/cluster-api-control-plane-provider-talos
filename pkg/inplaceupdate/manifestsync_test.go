@@ -17,13 +17,20 @@ import (
 )
 
 // recordingSyncer stands in for the ManifestSyncer of pkg/inplaceupdate/manifestsync.go:
-// it records every sync call instead of talking to a workload cluster.
+// it records every sync call instead of talking to a workload cluster. proxyImage is the
+// kube-proxy image of the cluster it models, which SyncManifests updates with the image of
+// the manifest it applied; an empty image is a cluster that was never synced.
 type recordingSyncer struct {
 	calls        int
 	kubeconfig   []byte
 	manifests    []*unstructured.Unstructured
 	talosVersion string
+	proxyImage   string
 	err          error
+}
+
+func (s *recordingSyncer) KubernetesVersion(_ context.Context, _ []byte) (string, error) {
+	return s.proxyImage, nil
 }
 
 func (s *recordingSyncer) SyncManifests(_ context.Context, kubeconfig []byte, objects []*unstructured.Unstructured, talosVersion string) error {
@@ -32,7 +39,37 @@ func (s *recordingSyncer) SyncManifests(_ context.Context, kubeconfig []byte, ob
 	s.manifests = objects
 	s.talosVersion = talosVersion
 
+	if s.err == nil {
+		s.proxyImage = kubeProxyImage(objects)
+	}
+
 	return s.err
+}
+
+// kubeProxyImage returns the image of the kube-proxy DaemonSet among the synced manifests, or
+// "" when the manifests carry none.
+func kubeProxyImage(objects []*unstructured.Unstructured) string {
+	for _, object := range objects {
+		if object.GetKind() != "DaemonSet" || object.GetName() != kubeProxyDaemonSetName {
+			continue
+		}
+
+		containers, found, err := unstructured.NestedSlice(object.Object, "spec", "template", "spec", "containers")
+		if err != nil || !found || len(containers) == 0 {
+			return ""
+		}
+
+		container, ok := containers[0].(map[string]any)
+		if !ok {
+			return ""
+		}
+
+		image, _ := container["image"].(string)
+
+		return image
+	}
+
+	return ""
 }
 
 // syncReader is a MetadataReader with the ControlPlaneMachineReader capability and the
