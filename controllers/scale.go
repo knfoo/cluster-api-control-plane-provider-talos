@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	controlplanev1 "github.com/siderolabs/cluster-api-control-plane-provider-talos/api/v1beta1"
@@ -80,7 +82,7 @@ func (r *TalosControlPlaneReconciler) scaleDownControlPlane(
 	}
 
 	// The Machine being deleted is on its way out, so the checks do not wait for it.
-	if wait, ok := r.controlPlaneChecks(ctx, tcp, controlPlane, deleteMachine); !ok {
+	if wait, ok, _ := r.controlPlaneChecks(ctx, tcp, controlPlane, deleteMachine); !ok {
 		return wait, nil
 	}
 
@@ -93,22 +95,14 @@ func (r *TalosControlPlaneReconciler) scaleDownControlPlane(
 
 	waitForNodeRefs := false
 
-	// iterate through the list of machines
-	// delete nodes for the machines which are being destroyed
+	// do not scale down until every machine of the control plane has a NodeRef
 	for _, machine := range controlPlane.Machines {
-		// do not allow scaling down until all nodes have nodeRefs
 		if !machine.Status.NodeRef.IsDefined() {
 			r.Log.Info("one of machines does not have NodeRef", "machine", machine.Name)
 
 			waitForNodeRefs = true
 
 			continue
-		}
-
-		if !machine.ObjectMeta.DeletionTimestamp.IsZero() {
-			r.Log.Info("machine is in process of deletion", "machine", machine.Name)
-
-			return r.deleteNode(ctx, client, machine)
 		}
 	}
 
@@ -138,16 +132,34 @@ func (r *TalosControlPlaneReconciler) scaleDownControlPlane(
 }
 
 // controlPlaneChecks runs the checks that must pass before a control-plane Machine is deleted or updated in
-// place: no remediation in progress, no Machine still leaving etcd, every Machine that stays finished its boot
-// sequence, and etcd healthy. excludeFor names the Machine the operation acts on: a control plane does not wait
-// for its boot sequence, because the operation is taking it out or updating it. It returns the requeue to wait
-// with, and whether the checks passed.
+// place: no Machine of the control plane is being deleted, no remediation in progress, no Machine still leaving
+// etcd, every Machine that stays finished its boot sequence, and etcd healthy. excludeFor names the Machine the
+// operation acts on: a control plane does not wait for its boot sequence, because the operation is taking it out
+// or updating it. It returns the requeue to wait with, whether the checks passed, and the Machine the failure is
+// attributable to. That Machine is nil when the failed check says nothing about one Machine, e.g. a Talos call
+// that errored or the etcd cluster as a whole, and the control plane waits for it to recover.
 func (r *TalosControlPlaneReconciler) controlPlaneChecks(
 	ctx context.Context,
 	tcp *controlplanev1.TalosControlPlane,
 	controlPlane *ControlPlane,
 	excludeFor ...*clusterv1.Machine,
-) (ctrl.Result, bool) {
+) (ctrl.Result, bool, *clusterv1.Machine) {
+	// KubeadmControlPlane does not delete or update a Machine in place while the control plane is already losing
+	// one, whatever Machine the operation is for: the Machine being deleted still has to leave etcd, and moving
+	// two control-plane Machines at once is more disruption than the rollout can absorb.
+	if deleting := controlPlane.Machines.Filter(collections.HasDeletionTimestamp); deleting.Len() > 0 {
+		conditions.Set(tcp, metav1.Condition{
+			Type:    string(controlplanev1.ResizedCondition),
+			Status:  metav1.ConditionFalse,
+			Reason:  controlplanev1.ScalingDownReason,
+			Message: fmt.Sprintf("Waiting for control plane machines %s to be deleted before scaling down", strings.Join(deleting.Names(), ", ")),
+		})
+
+		r.Log.Info("waiting for a control plane machine to be deleted before scaling down", "machines", deleting.Names())
+
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, false, nil
+	}
+
 	// Remediation deletes at most one Machine at a time: don't delete another one before its replacement is up.
 	if remediationInProgress(tcp) {
 		conditions.Set(tcp, metav1.Condition{
@@ -159,13 +171,13 @@ func (r *TalosControlPlaneReconciler) controlPlaneChecks(
 
 		r.Log.Info("waiting for remediation to complete before scaling down")
 
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, false
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, false, nil
 	}
 
 	// A Machine marked as leaving etcd is deleted, or counts again, once reconcileEtcdLeavingMachines could check
 	// whether its member left etcd: don't delete another one before.
 	for _, machine := range controlPlane.Machines {
-		if machine.DeletionTimestamp.IsZero() && machine.Annotations[etcdLeavingAnnotation] == "true" {
+		if machine.Annotations[etcdLeavingAnnotation] == "true" {
 			conditions.Set(tcp, metav1.Condition{
 				Type:    string(controlplanev1.ResizedCondition),
 				Status:  metav1.ConditionFalse,
@@ -175,12 +187,12 @@ func (r *TalosControlPlaneReconciler) controlPlaneChecks(
 
 			r.Log.Info("waiting for a machine to leave etcd before scaling down", "machine", machine.Name)
 
-			return ctrl.Result{RequeueAfter: 10 * time.Second}, false
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, false, nil
 		}
 	}
 
-	// Machines being deleted, leaving etcd or flagged as unhealthy are on their way out and may never finish booting
-	// again (e.g. after a reset): waiting for them would keep the scale down from deleting them.
+	// Machines flagged as unhealthy are on their way out and may never finish booting again (e.g. after a
+	// reset): waiting for them would keep the scale down from deleting them.
 	bootingMachines := controlPlane.Machines.Filter(collections.Not(collections.IsUnhealthyAndOwnerRemediated))
 
 	remaining := collections.Machines{}
@@ -191,19 +203,46 @@ func (r *TalosControlPlaneReconciler) controlPlaneChecks(
 		}
 	}
 
-	if err := r.ensureNodesBooted(ctx, tcp, remainingMachines(collections.ToMachineList(remaining).Items)); err != nil {
-		r.Log.Info("waiting for all nodes to finish boot sequence", "error", err)
+	// The boot sequence is reported by the Talos API of every Machine separately: a node still booting is that
+	// Machine's own failure, while a call that errored names no Machine, so the control plane waits for the
+	// Talos API to recover instead of deleting a Machine the failure says nothing about. The Machines are
+	// watched concurrently, each with its own timeout, so an unreachable Machine neither adds up the timeouts
+	// nor hides the state of the others.
+	machines := remaining.SortedByCreationTimestamp()
+	bootChecks := make([][]string, len(machines))
+	bootErrors := make([]error, len(machines))
 
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, false
+	var bootWG sync.WaitGroup
+
+	for i, machine := range machines {
+		bootWG.Go(func() {
+			bootChecks[i], bootErrors[i] = r.ensureNodesBooted(ctx, tcp, []clusterv1.Machine{*machine})
+		})
+	}
+
+	bootWG.Wait()
+
+	for i, machine := range machines {
+		if bootErrors[i] != nil {
+			r.Log.Info("failed to check the boot sequence of a machine", "machine", machine.Name, "error", bootErrors[i])
+
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, false, nil
+		}
+
+		if len(bootChecks[i]) > 0 {
+			r.Log.Info("waiting for machine to finish boot sequence", "machine", machine.Name, "nodes", bootChecks[i])
+
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, false, machine
+		}
 	}
 
 	if !conditions.IsTrue(tcp, string(controlplanev1.EtcdClusterHealthyCondition)) {
 		r.Log.Info("waiting for etcd to become healthy before scaling down")
 
-		return ctrl.Result{RequeueAfter: 10 * time.Second}, false
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, false, nil
 	}
 
-	return ctrl.Result{}, true
+	return ctrl.Result{}, true, nil
 }
 
 // removeFromEtcdAndDelete removes the etcd member of the Machine, then deletes the Machine. If the member could not be

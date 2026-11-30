@@ -65,7 +65,10 @@ func (r *TalosControlPlaneReconciler) nodesHealthcheck(ctx context.Context, tcp 
 	return nil
 }
 
-func (r *TalosControlPlaneReconciler) ensureNodesBooted(ctx context.Context, tcp *controlplanev1.TalosControlPlane, machines []clusterv1.Machine) error {
+// ensureNodesBooted returns the nodes of the given machines whose boot sequence Talos has not finished, or the
+// error of the Talos call that could not answer: a node still booting is the failure of its own Machine, a failed
+// call is not the failure of any Machine.
+func (r *TalosControlPlaneReconciler) ensureNodesBooted(ctx context.Context, tcp *controlplanev1.TalosControlPlane, machines []clusterv1.Machine) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second*5)
 	defer cancel()
 
@@ -83,13 +86,13 @@ func (r *TalosControlPlaneReconciler) ensureNodesBooted(ctx context.Context, tcp
 	for _, machine := range machines {
 		client, err := r.talosconfigForMachines(ctx, tcp, machine)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		clients = append(clients, client)
 
 		if err := client.EventsWatchV2(ctx, eventsCh, talosclient.WithTailEvents(-1)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -114,7 +117,7 @@ loop:
 			case errors.Is(eventResult.Error, context.Canceled):
 				// expected, fine
 			default:
-				return fmt.Errorf("failed to watch events: %w", eventResult.Error)
+				return nil, fmt.Errorf("failed to watch events: %w", eventResult.Error)
 			}
 		} else {
 			event := eventResult.Event
@@ -145,9 +148,5 @@ loop:
 
 	sort.Strings(nodesNotFinishedBooting)
 
-	if len(nodesNotFinishedBooting) > 0 {
-		return fmt.Errorf("nodes %q are still in boot sequence", nodesNotFinishedBooting)
-	}
-
-	return nil
+	return nodesNotFinishedBooting, nil
 }

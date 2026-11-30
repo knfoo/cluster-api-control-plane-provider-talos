@@ -95,6 +95,7 @@ func newFakeTalosIdentity() (*fakeTalosIdentity, error) {
 type fakeTalosNode struct {
 	addr   string
 	events []*machineapi.Event
+	err    error
 	lock   sync.Mutex
 }
 
@@ -164,6 +165,15 @@ func (n *fakeTalosNode) booting(nodeName string) {
 	n.addEvents(nodeName, &machineapi.SequenceEvent{Sequence: "boot", Action: machineapi.SequenceEvent_START})
 }
 
+// failing makes the Talos API of the node answer the boot event watch with an error, the way a node whose API
+// is temporarily unreachable does.
+func (n *fakeTalosNode) failing(err error) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+
+	n.err = err
+}
+
 func (n *fakeTalosNode) addEvents(nodeName string, events ...*machineapi.SequenceEvent) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
@@ -194,7 +204,12 @@ func (s *fakeMachineService) Events(_ *machineapi.EventsRequest, serv machineapi
 	s.node.lock.Lock()
 	events := make([]*machineapi.Event, len(s.node.events))
 	copy(events, s.node.events)
+	err := s.node.err
 	s.node.lock.Unlock()
+
+	if err != nil {
+		return err
+	}
 
 	for _, event := range events {
 		if err := serv.Send(event); err != nil {
@@ -315,18 +330,22 @@ func stabilityTestControlPlane(ctx context.Context, tcp *controlplanev1.TalosCon
 
 // TestUpgradeControlPlaneChecksControlPlaneStability mirrors KubeadmControlPlane's preflight checks before an
 // in-place update: the checks scaleDownControlPlane runs before deleting a control plane Machine also run
-// before tryInPlaceUpdate, and the picked Machine is scaled down when it is the only one failing them.
+// before tryInPlaceUpdate, the control plane waits while one of its Machines is being deleted or a Talos call
+// failed without naming a Machine, and the picked Machine is scaled down only when it is the one failing them.
 func TestUpgradeControlPlaneChecksControlPlaneStability(t *testing.T) {
 	tests := []struct {
-		name               string
-		etcdHealthy        bool
-		remediation        bool
-		machineLeavingEtcd string
-		machineBooting     string
-		wantRequeueAfter   time.Duration
-		wantInPlaceUpdate  bool
-		wantScaledDown     string
-		wantCondition      string
+		name                    string
+		etcdHealthy             bool
+		remediation             bool
+		machineLeavingEtcd      string
+		machineBooting          string
+		machineDeleting         string
+		talosCallFailing        string
+		wantRequeueAfter        time.Duration
+		wantInPlaceUpdate       bool
+		wantScaledDown          string
+		wantCondition           string
+		checksPassWithoutPicked bool
 	}{
 		{
 			name:             "wait while etcd is unhealthy",
@@ -352,6 +371,20 @@ func TestUpgradeControlPlaneChecksControlPlaneStability(t *testing.T) {
 			machineLeavingEtcd: "cp-2",
 			wantRequeueAfter:   10 * time.Second,
 			wantCondition:      "Waiting for machine cp-2 to leave etcd before scaling down",
+		},
+		{
+			name:             "wait while a control plane Machine is being deleted",
+			etcdHealthy:      true,
+			machineDeleting:  "cp-3",
+			wantRequeueAfter: 10 * time.Second,
+			wantCondition:    "Waiting for control plane machines cp-3 to be deleted before scaling down",
+		},
+		{
+			name:                    "wait while a Talos call of the picked Machine fails without naming a Machine",
+			etcdHealthy:             true,
+			talosCallFailing:        "cp-1",
+			wantRequeueAfter:        10 * time.Second,
+			checksPassWithoutPicked: true,
 		},
 		{
 			name:              "update the picked Machine in place when the control plane is stable",
@@ -409,10 +442,19 @@ func TestUpgradeControlPlaneChecksControlPlaneStability(t *testing.T) {
 				controlPlane.Machines[tt.machineLeavingEtcd].Annotations = map[string]string{etcdLeavingAnnotation: "true"}
 			}
 
+			if tt.machineDeleting != "" {
+				deleting := controlPlane.Machines[tt.machineDeleting]
+				deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				deleting.Finalizers = append(deleting.Finalizers, clusterv1.MachineFinalizer)
+			}
+
 			for name, node := range nodes {
-				if name == tt.machineBooting {
+				switch name {
+				case tt.talosCallFailing:
+					node.failing(fmt.Errorf("the Talos API of node %s is unreachable", name))
+				case tt.machineBooting:
 					node.booting(name)
-				} else {
+				default:
 					node.finishedBoot(name)
 				}
 			}
@@ -523,6 +565,12 @@ func TestUpgradeControlPlaneChecksControlPlaneStability(t *testing.T) {
 				g.Expect(condition.Message).To(Equal(tt.wantCondition))
 			} else {
 				g.Expect(condition).To(BeNil(), "no scale down started while the control plane is unstable")
+			}
+
+			if tt.checksPassWithoutPicked {
+				_, stable, failedMachine := r.controlPlaneChecks(ctx, tcp, controlPlane, controlPlane.Machines["cp-1"])
+				g.Expect(stable).To(BeTrue(), "the control plane is stable without the picked Machine")
+				g.Expect(failedMachine).To(BeNil(), "a Talos call that failed is not attributed to a Machine")
 			}
 		})
 	}
