@@ -89,7 +89,7 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		return refuse("the Kubernetes version changes")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	ctx, cancel := h.requestContext(ctx)
 	defer cancel()
 
 	// The machine configuration of a MachineSet rollout is the configuration the template renders

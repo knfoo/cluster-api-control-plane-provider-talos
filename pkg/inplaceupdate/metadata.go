@@ -110,7 +110,7 @@ func (r *kubeMetadataReader) MachineAddresses(ctx context.Context, namespace, na
 }
 
 func (r *kubeMetadataReader) ControlPlaneMachines(ctx context.Context, namespace, clusterName string) ([]clusterv1.Machine, error) {
-	machines, err := r.listMachines(ctx, map[string]string{
+	machines, err := r.listMachines(ctx, namespace, map[string]string{
 		clusterv1.ClusterNameLabel:         clusterName,
 		clusterv1.MachineControlPlaneLabel: "",
 	})
@@ -122,7 +122,7 @@ func (r *kubeMetadataReader) ControlPlaneMachines(ctx context.Context, namespace
 }
 
 func (r *kubeMetadataReader) MachineSetMachines(ctx context.Context, namespace, machineSetName string) ([]clusterv1.Machine, error) {
-	machines, err := r.listMachines(ctx, map[string]string{clusterv1.MachineSetNameLabel: machineSetName})
+	machines, err := r.listMachines(ctx, namespace, map[string]string{clusterv1.MachineSetNameLabel: machineSetName})
 	if err != nil {
 		return nil, errors.Wrapf(err, "listing the machines of machine set %q", machineSetName)
 	}
@@ -130,11 +130,14 @@ func (r *kubeMetadataReader) MachineSetMachines(ctx context.Context, namespace, 
 	return machines, nil
 }
 
-// listMachines reads the Machines carrying the given labels.
-func (r *kubeMetadataReader) listMachines(ctx context.Context, labels map[string]string) ([]clusterv1.Machine, error) {
+// listMachines reads the Machines of namespace carrying the given labels. A MachineSet name is
+// unique within its namespace only, so a machine set with the same name in another namespace does
+// not contribute its Machines: the list is restricted to the namespace of the machine set, the way
+// the controllers of Cluster API list the objects of the namespace they reconcile.
+func (r *kubeMetadataReader) listMachines(ctx context.Context, namespace string, labels map[string]string) ([]clusterv1.Machine, error) {
 	list := &clusterv1.MachineList{}
 
-	if err := r.client.List(ctx, list, client.MatchingLabels(labels)); err != nil {
+	if err := r.client.List(ctx, list, client.MatchingLabels(labels), client.InNamespace(namespace)); err != nil {
 		return nil, err
 	}
 

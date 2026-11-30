@@ -41,8 +41,17 @@ const (
 	// looks at the machine again after applying a configuration.
 	DefaultRetryAfterSeconds = 10
 
-	// DefaultRequestTimeout bounds a single call to the Talos API.
-	DefaultRequestTimeout = 30 * time.Second
+	// DefaultRequestTimeout is the budget a hook request has for the calls to the Talos API when
+	// the request carries no deadline of its own. Cluster API calls a hook with the timeout of its
+	// handler registration - DefaultHandlersTimeoutSeconds when the registration sets none - so the
+	// budget stays below that timeout: a node that does not answer returns its refusal inside the
+	// deadline instead of running the call past it.
+	DefaultRequestTimeout = time.Duration(runtimehooksv1.DefaultHandlersTimeoutSeconds-1) * time.Second
+
+	// answerMargin is the time a hook request keeps free to write its answer. When the request
+	// already carries the caller's deadline, its Talos calls end this much before the deadline, so
+	// the answer of a hook is read by the caller rather than lost to a timed out call.
+	answerMargin = time.Second
 
 	// talosConfigSecretName is the name of the secret the bootstrap provider stores the
 	// talosconfig of a cluster under: clusterName + "-talosconfig".
@@ -121,6 +130,21 @@ func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration,
 	}
 }
 
+// requestContext bounds the work of one hook request so the hook answers within the timeout Cluster
+// API calls it with: the deadline the request carries, less the margin needed to write the answer,
+// or DefaultRequestTimeout when the request has no deadline. A node that does not answer then
+// returns its refusal inside the deadline instead of keeping the hook busy past it, which is what
+// makes Cluster API roll the machine out rather than retry the call.
+func (h *Handler) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := h.timeout
+
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = time.Until(deadline) - answerMargin
+	}
+
+	return context.WithTimeout(ctx, timeout)
+}
+
 // CanUpdateMachine is the CanUpdateMachine hook. It returns a patch for the TalosConfig object only
 // when the whole change is a machine configuration change that Talos applies with mode NO_REBOOT
 // after a DryRun.
@@ -163,7 +187,7 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		return refuse("the infrastructure machine spec changes")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	ctx, cancel := h.requestContext(ctx)
 	defer cancel()
 
 	plan, err := h.planInPlaceUpdate(ctx, req.Current.BootstrapConfig, req.Desired.BootstrapConfig, req.Current.Machine, req.Desired.Machine)
@@ -273,7 +297,7 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	ctx, cancel := h.requestContext(ctx)
 	defer cancel()
 
 	config, metadataPending, err := h.renderMachineConfig(ctx, spec, req.Desired.Machine)

@@ -178,3 +178,53 @@ func TestMachineSetMachinesReadsTheMachinesOfAMachineSet(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(machines).To(BeEmpty())
 }
+
+// TestMachineSetMachinesReadsOnlyTheMachinesOfItsNamespace checks that the Machines of a machine
+// set are read in the namespace of that machine set: a MachineSet name is unique within its
+// namespace only, so a machine set of the same name in another namespace must not add its Machines
+// to the rollout of this one.
+func TestMachineSetMachinesReadsOnlyTheMachinesOfItsNamespace(t *testing.T) {
+	g := NewWithT(t)
+
+	worker := func(namespace, name, machineSet string) *clusterv1.Machine {
+		return &clusterv1.Machine{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+				Labels: map[string]string{
+					clusterv1.ClusterNameLabel:    "test-cluster",
+					clusterv1.MachineSetNameLabel: machineSet,
+				},
+			},
+		}
+	}
+
+	reader := NewKubeMetadataReader(metadataClient(
+		worker("default", "worker-default-1", "workers-abc123"),
+		worker("default", "worker-default-2", "workers-abc123"),
+		worker("other-namespace", "worker-other-1", "workers-abc123"),
+		worker("other-namespace", "worker-other-2", "workers-def456"),
+	))
+
+	names := func(machines []clusterv1.Machine) []string {
+		names := make([]string, 0, len(machines))
+
+		for _, machine := range machines {
+			names = append(names, machine.Name)
+		}
+
+		return names
+	}
+
+	machines, err := reader.(MachineSetMachineReader).MachineSetMachines(context.Background(), "default", "workers-abc123")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(names(machines)).To(ConsistOf("worker-default-1", "worker-default-2"))
+
+	machines, err = reader.(MachineSetMachineReader).MachineSetMachines(context.Background(), "other-namespace", "workers-abc123")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(names(machines)).To(ConsistOf("worker-other-1"))
+
+	machines, err = reader.(MachineSetMachineReader).MachineSetMachines(context.Background(), "namespace-without-machines", "workers-abc123")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(machines).To(BeEmpty())
+}

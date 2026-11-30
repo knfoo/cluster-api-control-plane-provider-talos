@@ -44,7 +44,7 @@ const (
 	// the update as in progress and Cluster API calls it again rather than holding the
 	// request open for minutes.
 	manifestSyncWaitInterval = 2 * time.Second
-	manifestSyncWaitTimeout  = 10 * time.Second
+	manifestSyncWaitTimeout  = 5 * time.Second
 
 	// kubeProxyNamespace and kubeProxyDaemonSetName name the DaemonSet the bootstrap manifests
 	// manage in every Kubernetes cluster Talos bootstraps.

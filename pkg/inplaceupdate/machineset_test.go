@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
@@ -703,6 +705,73 @@ func TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun(t *testing.T) {
 		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
 		g.Expect(applier.dryRunRuns).To(BeZero(), test.name)
 	}
+}
+
+// silentApplier stands in for a node that never answers the Talos API: every call returns only when
+// its context is done, which is what a node that does not respond does inside a hook request.
+type silentApplier struct{}
+
+func (silentApplier) DryRun(ctx context.Context, _ string, _ []byte) (ApplyStatus, error) {
+	<-ctx.Done()
+
+	return ApplyStatus{}, errors.New("the node did not answer")
+}
+
+func (silentApplier) Apply(ctx context.Context, _ string, _ []byte) error {
+	<-ctx.Done()
+
+	return errors.New("the node did not answer")
+}
+
+func (silentApplier) NodeStatus(ctx context.Context, _ string) (NodeStatus, error) {
+	<-ctx.Done()
+
+	return NodeStatus{}, errors.New("the node did not answer")
+}
+
+func (silentApplier) BootstrapManifests(ctx context.Context, _ string) ([]*unstructured.Unstructured, error) {
+	<-ctx.Done()
+
+	return nil, errors.New("the node did not answer")
+}
+
+// TestCanUpdateMachineSetRefusesAnUnreachableNodeInsideTheHookTimeout checks that the work of one
+// hook request is bounded by the timeout Cluster API calls the hook with: the runtime client puts the
+// timeout of the handler registration in the deadline of the request context, and the Talos calls of
+// the request end inside that deadline. A node that never answers then delivers the refusal of the
+// MachineSet - Success with no patch, so Cluster API rolls it out - instead of keeping the hook busy
+// past the deadline, where the caller times out and the hook is retried instead of the MachineSet
+// being rolled out.
+func TestCanUpdateMachineSetRefusesAnUnreachableNodeInsideTheHookTimeout(t *testing.T) {
+	g := NewWithT(t)
+
+	nodes := &machineSetNodes{
+		fakeMetadata: clusterMetadata(),
+		machines: []machineSetNode{
+			{name: "worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+		},
+	}
+
+	handler := fakeHandler(silentApplier{}, nodes)
+
+	// A hook call carries the timeout of its registration as the deadline of its context; a shorter
+	// one than the default keeps the test quick.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+	handler.CanUpdateMachineSet(ctx, canUpdateMachineSetRequest(
+		workerMachineSet("workers", "v1.33.1", "talosconfig-1"),
+		workerMachineSet("workers", "v1.33.1", "talosconfig-2"),
+		talosConfigTemplateRaw("talosconfig-1", map[string]any{"talosVersion": "v1.12.12", "data": baseConfig}),
+		talosConfigTemplateRaw("talosconfig-2", map[string]any{"talosVersion": "v1.12.12", "data": machineEnvConfig}),
+		infraMachineTemplate("infra-template", "talos-image"),
+	), resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
+	g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty())
+	g.Expect(ctx.Err()).To(BeNil(), "the hook answered while the caller was still waiting for it")
 }
 
 // metadataTagPatch is the strategic patch of a Metal3/CAPM3 TalosConfigTemplate: the hostname of the
