@@ -13,11 +13,11 @@ import (
 	cabptv1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1alpha3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/utils/ptr"
 	utilfeature "k8s.io/component-base/featuregate/testing"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	runtimev1beta2 "sigs.k8s.io/cluster-api/api/runtime/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
+	runtimev1beta2 "sigs.k8s.io/cluster-api/api/runtime/v1beta2"
 	"sigs.k8s.io/cluster-api/feature"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -162,7 +162,6 @@ func Test_inPlaceUpdateResultKeepsTheVersionOfAnUpToDateMachine(t *testing.T) {
 }
 
 // Test_tryInPlaceUpdateWritesTheControlPlaneVersionToTheMachine checks the in-place update decision
-// end to end, without envtest, the way KubeadmControlPlane tests it: a Machine of a control plane that
 // has a newer Kubernetes version than the Machine, the fake client holding the Machine and its objects,
 // and the test seams of the in-place path standing in for the extension, which patches the Machine's
 // version when the request carries a Kubernetes version change.

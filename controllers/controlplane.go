@@ -89,10 +89,8 @@ func (c *ControlPlane) UnhealthyMachines() collections.Machines {
 	return c.Machines.Filter(collections.IsUnhealthyAndOwnerRemediated, collections.Not(collections.HasDeletionTimestamp))
 }
 
-// MachinesToCompleteTriggerInPlaceUpdate returns the Machines for which triggering the in-place update
-// stopped after the UpdateInProgressAnnotation was written and before the UpdateMachine hook was marked
-// pending, i.e. the trigger has to be completed on the next reconcile. It mirrors
-// KubeadmControlPlane's MachinesToCompleteTriggerInPlaceUpdate.
+// MachinesToCompleteTriggerInPlaceUpdate returns the Machines whose in-place update trigger stopped after
+// the UpdateInProgressAnnotation was written and before the UpdateMachine hook was marked pending.
 func (c *ControlPlane) MachinesToCompleteTriggerInPlaceUpdate() collections.Machines {
 	return c.Machines.Filter(func(machine *clusterv1.Machine) bool {
 		_, ok := machine.Annotations[clusterv1.UpdateInProgressAnnotation]
@@ -103,8 +101,7 @@ func (c *ControlPlane) MachinesToCompleteTriggerInPlaceUpdate() collections.Mach
 
 // MachinesToCompleteInPlaceUpdate returns the Machines whose in-place update was triggered and has not
 // finished. The Machine controller removes the UpdateInProgressAnnotation once the UpdateMachine hook is
-// done, so the annotation is the marker of an update in progress. It mirrors
-// KubeadmControlPlane's MachinesToCompleteInPlaceUpdate.
+// done, so the annotation is the marker of an update in progress.
 func (c *ControlPlane) MachinesToCompleteInPlaceUpdate() collections.Machines {
 	return c.Machines.Filter(func(machine *clusterv1.Machine) bool {
 		_, ok := machine.Annotations[clusterv1.UpdateInProgressAnnotation]
@@ -363,14 +360,13 @@ func metadataDefaults(cfg cabptv1.TalosConfigSpec, infraRefName string) (cabptv1
 	return spec, err
 }
 
-// inPlaceUpdateResult computes the objects an in-place update of one Machine would write, the way
-// KubeadmControlPlane builds its UpToDateResult before calling tryInPlaceUpdate: the desired Machine
-// from the machine template, the desired InfraMachine cloned from the
-// infrastructure template and the desired TalosConfig carrying the control plane configuration.
+// inPlaceUpdateResult computes the objects an in-place update of one Machine would write: the desired
+// Machine from the machine template, the desired InfraMachine cloned from the infrastructure template and
+// the desired TalosConfig carrying the control plane configuration.
 //
-// A nil desired object means the update cannot be computed, which makes the Machine roll out as today:
-// that happens when the InfraMachine or the TalosConfig of the Machine is gone, or when the control
-// plane does not have an infrastructure template to clone.
+// A nil desired object means the update cannot be computed, which makes the Machine roll out: that
+// happens when the InfraMachine or the TalosConfig of the Machine is gone, or when the control plane does
+// not have an infrastructure template to clone.
 func (c *ControlPlane) inPlaceUpdateResult(machine *clusterv1.Machine) (UpToDateResult, error) {
 	result := UpToDateResult{
 		DesiredMachine:      computeDesiredMachine(c.TCP, c.Cluster, machine),
@@ -379,9 +375,8 @@ func (c *ControlPlane) inPlaceUpdateResult(machine *clusterv1.Machine) (UpToDate
 	}
 
 	// computeDesiredMachine keeps the Machine's version, which only changes through a rollout, so the
-	// in-place update has to carry the Kubernetes version of the TalosControlPlane itself: a Machine
-	// whose version differs from the TalosControlPlane's is exactly the Machine that is not up to date
-	// and has to be updated in place. KubeadmControlPlane does the same in its matchesMachineSpec filter.
+	// in-place update has to carry the Kubernetes version of the TalosControlPlane itself. A Machine whose
+	// version differs from the TalosControlPlane's is the Machine that is not up to date.
 	result.DesiredMachine.Spec.Version = c.TCP.Spec.Version
 
 	if c.infraTemplate == nil || result.CurrentInfraMachine == nil || result.CurrentTalosConfig == nil {

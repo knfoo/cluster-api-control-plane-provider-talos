@@ -34,11 +34,9 @@ func moduleRoot() (string, error) {
 	}
 }
 
-// controlPlaneCRDs are the control-plane CRDs regenerated against the CABPT fork, whose
-// TalosConfigSpec carries the template-rendering fields. The dependency is switched to that fork by
-// the replace in go.mod, mirroring patch:931 of cacppt-3a04b57-v1beta2-and-cabpt-template.patch; the
-// fields reach TalosControlPlane and TalosControlPlaneTemplate through the embedded spec, with no
-// CACPPT API code change.
+// controlPlaneCRDs are the control-plane CRDs of the bootstrap provider dependency, whose TalosConfigSpec
+// carries the template-rendering fields. The fields reach TalosControlPlane and TalosControlPlaneTemplate
+// through the embedded spec, so the CRDs of that dependency have to be registered for the conversion to work.
 type controlPlaneCRD struct {
 	path string
 	kind string

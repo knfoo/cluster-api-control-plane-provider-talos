@@ -183,7 +183,6 @@ func inPlaceUpdateScheme() (*runtime.Scheme, error) {
 	return scheme, nil
 }
 
-// Test_triggerInPlaceUpdate mirrors the in-place update trigger test of KubeadmControlPlane:
 // the Machine, its InfraMachine and its TalosConfig carry the UpdateInProgressAnnotation, the
 // UpdateMachine hook is marked pending on the Machine, and no Machine is deleted.
 func Test_triggerInPlaceUpdate(t *testing.T) {
@@ -266,7 +265,7 @@ func Test_triggerInPlaceUpdate(t *testing.T) {
 	}
 }
 
-// Test_MarkAsPending checks the copy of Cluster API's internal hook helper the fork carries: the hook
+// Test_MarkAsPending checks the hook helper's copy of Cluster API's behavior: the hook
 // is added to the PendingHooksAnnotation of the object, and several hooks are comma separated.
 func Test_MarkAsPending(t *testing.T) {
 	g := NewWithT(t)
@@ -296,11 +295,10 @@ func Test_MarkAsPending(t *testing.T) {
 	g.Expect(gotMachine.Annotations[runtimev1beta2.PendingHooksAnnotation]).To(Equal("UpdateMachine,CanUpdateMachine"))
 }
 
-// TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager checks that the in-place trigger owns only the
-// spec and the update-in-progress annotation. The machine template's labels and annotations
-// stay owned by the metadata field manager capi-taloscontrolplane-metadata, so a label removed from
-// the machine template and dropped by applyMetadata is gone from the InfraMachine
-// and the TalosConfig after an in-place update, instead of being kept by the trigger's field manager.
+// TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager checks that the in-place trigger owns only the spec
+// and the update-in-progress annotation. The machine template's labels and annotations stay owned by the
+// metadata field manager capi-taloscontrolplane-metadata, so a label removed from the machine template and
+// dropped by applyMetadata is gone from the InfraMachine and the TalosConfig after an in-place update.
 // envtest is required because the fake client does not track managed fields.
 func TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager(t *testing.T) {
 	g := NewWithT(t)
@@ -342,8 +340,8 @@ func TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager(t *testing.T) {
 	// The machine template's labels and annotations, one of each the test removes later.
 	templateLabels := map[string]string{
 		clusterv1.ClusterNameLabel: "cluster-1",
-		"label-to-remove":         "value",
-		"label-kept":              "value",
+		"label-to-remove":          "value",
+		"label-kept":               "value",
 	}
 	templateAnnotations := map[string]string{
 		"annotation-1":         "annotation-value-1",
@@ -356,8 +354,8 @@ func TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager(t *testing.T) {
 	result.DesiredInfraMachine.SetAnnotations(map[string]string{
 		clusterv1.TemplateClonedFromNameAnnotation:      "infra-machine-template",
 		clusterv1.TemplateClonedFromGroupKindAnnotation: inPlaceInfraTemplateKind + ".infrastructure.cluster.x-k8s.io",
-		"annotation-1":                                  "annotation-value-1",
-		"annotation-to-remove":                          "value",
+		"annotation-1":         "annotation-value-1",
+		"annotation-to-remove": "value",
 	})
 	result.DesiredTalosConfig.Labels = templateLabels
 	result.DesiredTalosConfig.Annotations = templateAnnotations
@@ -422,7 +420,7 @@ func TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager(t *testing.T) {
 	// the trigger never owned are removed from both objects.
 	reducedLabels := map[string]string{
 		clusterv1.ClusterNameLabel: "cluster-1",
-		"label-kept":              "value",
+		"label-kept":               "value",
 	}
 	reducedAnnotations := map[string]string{
 		"annotation-1": "annotation-value-1",
@@ -432,10 +430,10 @@ func TestTriggerInPlaceUpdateLeavesLabelsToMetadataManager(t *testing.T) {
 	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(infraMachine), gotInfra)).To(Succeed())
 	g.Expect(gotInfra.GetLabels()).To(Equal(reducedLabels))
 	g.Expect(gotInfra.GetAnnotations()).To(Equal(map[string]string{
-		"annotation-1":                                    "annotation-value-1",
-		clusterv1.UpdateInProgressAnnotation:              "",
-		clusterv1.TemplateClonedFromNameAnnotation:        "infra-machine-template",
-		clusterv1.TemplateClonedFromGroupKindAnnotation:   inPlaceInfraTemplateKind + ".infrastructure.cluster.x-k8s.io",
+		"annotation-1":                                  "annotation-value-1",
+		clusterv1.UpdateInProgressAnnotation:            "",
+		clusterv1.TemplateClonedFromNameAnnotation:      "infra-machine-template",
+		clusterv1.TemplateClonedFromGroupKindAnnotation: inPlaceInfraTemplateKind + ".infrastructure.cluster.x-k8s.io",
 	}))
 
 	g.Expect(r.applyMetadata(ctx, gotTalosConfig, reducedLabels, reducedAnnotations)).To(Succeed())

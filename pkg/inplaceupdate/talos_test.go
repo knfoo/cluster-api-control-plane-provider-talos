@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 package inplaceupdate
 
@@ -199,11 +199,11 @@ func TestNodeStatusRequiresAnEndpoint(t *testing.T) {
 	g.Expect(err).NotTo(BeNil())
 }
 
-// Talos before v1.14 answers a request with mode ApplyConfigurationRequest_NO_REBOOT for a change
-// it cannot apply without booting the node with gRPC status InvalidArgument and the message "this
-// config change can't be applied in immediate mode", not with a mode. The applier reads it the same
-// way a reboot mode reported by a newer node is read, so the hooks roll the machine out instead of
-// failing, and a wrapped refusal is still recognised.
+// TestApplyStatusOfATalosImmediateModeRefusal checks that Talos before v1.14 answers a request with mode
+// ApplyConfigurationRequest_NO_REBOOT for a change it cannot apply without booting the node with gRPC status
+// InvalidArgument and the message "this config change can't be applied in immediate mode", not with a mode. The
+// applier reads it as a reboot requirement, so the hooks roll the machine out rather than failing, and a
+// wrapped refusal is still recognised.
 func TestApplyStatusOfATalosImmediateModeRefusal(t *testing.T) {
 	g := NewWithT(t)
 

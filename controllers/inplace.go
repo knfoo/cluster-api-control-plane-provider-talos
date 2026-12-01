@@ -36,27 +36,21 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// The mirrored extension lookup reads ExtensionConfig objects and the namespaces that scope them, the
-// same reads the upstream Runtime SDK client performs (sigs.k8s.io/cluster-api/internal/runtime/client
-// and sigs.k8s.io/cluster-api/internal/runtime/registry), so the manager role needs access to them.
+// The extension lookup reads ExtensionConfig objects and the namespaces that scope them, so the manager
+// role needs access to them.
 // +kubebuilder:rbac:groups=runtime.cluster.x-k8s.io,resources=extensionconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;list;watch
 
-// RuntimeClient is the part of Cluster API's Runtime SDK client that the control-plane provider needs
-// to decide whether a Machine can be updated in place. Cluster API keeps its own client and extension
-// registry in internal/ packages, which a provider cannot import, so the extension lookup and the hook
-// call are mirrored in this file: they follow GetAllExtensions in
-// sigs.k8s.io/cluster-api/internal/runtime/client, GetAllExtensionConfigs in
-// sigs.k8s.io/cluster-api/internal/runtime/registry, and CallExtension, urlForExtension,
-// createHTTPClient and httpCall in sigs.k8s.io/cluster-api/internal/runtime/client.
+// RuntimeClient is the Runtime SDK client needed to decide whether a Machine can be updated in place.
+// Cluster API's own client and extension registry are internal packages a provider cannot import, so the
+// extension lookup and hook call are implemented here.
 type RuntimeClient interface {
 	// GetAllExtensions returns the canonical names of the extension handlers registered for hook.
 	GetAllExtensions(ctx context.Context, hook runtimecatalog.Hook, forObject client.Object) ([]string, error)
 
 	// CallExtension calls the extension handler registered for hook under the canonical handler name
 	// handler ("HANDLER_NAME.EXTENSION_NAME") and writes the answer into response. It returns an error
-	// when the call fails or when the handler answers with a Failure response, as upstream CallExtension
-	// does.
+	// when the call fails or when the handler answers with a Failure response.
 	CallExtension(ctx context.Context, hook runtimecatalog.Hook, forObject client.Object, handler string, request runtimehooksv1.RequestObject, response runtimehooksv1.ResponseObject) error
 }
 
@@ -69,8 +63,7 @@ type extensionRuntimeClient struct {
 	client client.Client
 }
 
-// GetAllExtensions mirrors the upstream client of the same name: the handlers of an extension are the
-// ones the Runtime SDK discovered into the status of its ExtensionConfig object.
+// GetAllExtensions returns the canonical handler names of extensions discovered by the Runtime SDK.
 func (c *extensionRuntimeClient) GetAllExtensions(ctx context.Context, hook runtimecatalog.Hook, forObject client.Object) ([]string, error) {
 	extensionConfigs := &runtimev1beta2.ExtensionConfigList{}
 	if err := c.client.List(ctx, extensionConfigs); err != nil {
@@ -92,8 +85,7 @@ func (c *extensionRuntimeClient) GetAllExtensions(ctx context.Context, hook runt
 			if handler.RequestHook.Hook != hookName {
 				continue
 			}
-			// Status.Handlers[].Name is already canonical ("HANDLER_NAME.EXTENSION_NAME"): discovery
-			// writes it that way and the runtime hook registry keys its registrations by it, so
+			// Status.Handlers[].Name is already canonical ("HANDLER_NAME.EXTENSION_NAME"), so
 			// GetAllExtensions returns it unchanged.
 			handlers = append(handlers, handler.Name)
 		}
@@ -118,12 +110,9 @@ func (c *extensionRuntimeClient) namespaceMatches(ctx context.Context, selector 
 
 // canUpdateMachine and the CanUpdateMachine hook call live in inplace_canupdatemachine.go.
 
-// CallExtension calls one registered extension handler. It mirrors CallExtension, urlForExtension,
-// createHTTPClient, httpCall and validateResponseStatus of
-// sigs.k8s.io/cluster-api/internal/runtime/client, which a provider cannot import: the handler's
-// ExtensionConfig is read from the management cluster, the hook URL is computed from its clientConfig
-// and the call is made over https, validating the extension certificate against the caBundle of the
-// ExtensionConfig.
+// CallExtension calls one registered extension handler. The handler's ExtensionConfig is read from the
+// management cluster, the hook URL is computed from its clientConfig and the call is made over https,
+// validating the extension certificate against the ExtensionConfig caBundle.
 func (c *extensionRuntimeClient) CallExtension(ctx context.Context, hook runtimecatalog.Hook, forObject client.Object, handler string, request runtimehooksv1.RequestObject, response runtimehooksv1.ResponseObject) error {
 	log := ctrl.LoggerFrom(ctx).WithValues("extensionHandler", handler, "hook", runtimecatalog.HookName(hook))
 	ctx = ctrl.LoggerInto(ctx, log)
@@ -178,7 +167,7 @@ func (c *extensionRuntimeClient) CallExtension(ctx context.Context, hook runtime
 	}
 
 	// The provider builds the request with the hook types of api/runtime/hooks/v1alpha1 and does not
-	// convert between hook versions, as the upstream catalog does.
+	// convert between hook versions.
 	if registration.RequestHook.APIVersion != runtimehooksv1.GroupVersion.String() {
 		return errors.Errorf("failed to call extension handler %q: extension %q serves hook %q at APIVersion %s, the provider only calls %s",
 			handler, extensionName, registration.RequestHook.Hook, registration.RequestHook.APIVersion, runtimehooksv1.GroupVersion.String())
@@ -189,8 +178,7 @@ func (c *extensionRuntimeClient) CallExtension(ctx context.Context, hook runtime
 			handler, extensionConfig.Name, forObject.GetNamespace(), forObject.GetName())
 	}
 
-	// The settings of the registration are merged into the request; the settings already in the
-	// request win (upstream cloneAndAddSettings).
+	// The settings of the registration are merged into the request; the settings already in the request win.
 	settings := maps.Clone(extensionConfig.Spec.Settings)
 	if settings == nil {
 		settings = map[string]string{}
@@ -212,8 +200,8 @@ func (c *extensionRuntimeClient) CallExtension(ctx context.Context, hook runtime
 		return errors.Wrapf(err, "failed to call extension handler %q", handler)
 	}
 
-	// The pinned server name is the host without the port, as the runtime client calls its http client
-	// with the URL hostname: a ServerName carrying the port never matches the extension certificate.
+	// The pinned server name is the host without the port: a ServerName carrying the port never matches
+	// the extension certificate.
 	httpClient, err := extensionHTTPClient(extensionConfig.Spec.ClientConfig.CABundle, extensionURL.Hostname())
 	if err != nil {
 		return errors.Wrapf(err, "failed to call extension handler %q: failed to create the http client", handler)
@@ -261,13 +249,11 @@ func (c *extensionRuntimeClient) CallExtension(ctx context.Context, hook runtime
 		return extensionCallError(registration, response, errors.Wrapf(err, "http call to extension handler %q failed: failed to decode the response", handler))
 	}
 
-	// A handler that answers with Failure is an error, not a rollout decision
-	// (upstream validateResponseStatus).
+	// A handler that answers with Failure is an error, not a rollout decision.
 	return validateResponseStatus(response, "call extension handler", handler)
 }
 
-// extensionNameFromHandlerName mirrors ExtensionNameFromHandlerName of
-// sigs.k8s.io/cluster-api/internal/runtime/client.
+// extensionNameFromHandlerName returns the extension part of a canonical handler name.
 func extensionNameFromHandlerName(registeredHandlerName string) (string, error) {
 	parts := strings.Split(registeredHandlerName, ".")
 	if len(parts) != 2 {
@@ -277,7 +263,7 @@ func extensionNameFromHandlerName(registeredHandlerName string) (string, error) 
 	return parts[1], nil
 }
 
-// urlForExtension mirrors urlForExtension of sigs.k8s.io/cluster-api/internal/runtime/client.
+// urlForExtension computes the hook URL from the clientConfig.
 func urlForExtension(config runtimev1beta2.ClientConfig, requestHook runtimev1beta2.GroupVersionHook, handlerName string) (*url.URL, error) {
 	var extensionURL *url.URL
 
@@ -332,9 +318,8 @@ func splitAPIVersion(apiVersion string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
-// extensionHTTPClient mirrors createHTTPClient of sigs.k8s.io/cluster-api/internal/runtime/client:
-// the extension is called over https, validating its certificate with the caBundle of the
-// ExtensionConfig, and redirects are not followed so the pinned server name cannot be bypassed.
+// extensionHTTPClient calls an extension over https, validating its certificate with the caBundle of the
+// ExtensionConfig. Redirects are not followed so the pinned server name cannot be bypassed.
 func extensionHTTPClient(caBundle []byte, host string) (*http.Client, error) {
 	tlsConfig := &tls.Config{ServerName: host}
 
@@ -355,8 +340,7 @@ func extensionHTTPClient(caBundle []byte, host string) (*http.Client, error) {
 	}, nil
 }
 
-// extensionCallError applies the FailurePolicy of the handler registration to a transport level
-// error, as upstream CallExtension does with errCallingExtensionHandler.
+// extensionCallError applies the FailurePolicy of the handler registration to a transport level error.
 func extensionCallError(registration runtimev1beta2.ExtensionHandler, response runtimehooksv1.ResponseObject, err error) error {
 	if registration.FailurePolicy == runtimev1beta2.FailurePolicyIgnore {
 		response.SetStatus(runtimehooksv1.ResponseStatusSuccess)
@@ -368,8 +352,7 @@ func extensionCallError(registration runtimev1beta2.ExtensionHandler, response r
 	return err
 }
 
-// validateResponseStatus mirrors validateResponseStatus of
-// sigs.k8s.io/cluster-api/internal/runtime/client.
+// validateResponseStatus reports a handler response with status other than Success as an error.
 func validateResponseStatus(response runtimehooksv1.ResponseObject, operationName, targetName string) error {
 	if response.GetStatus() != runtimehooksv1.ResponseStatusSuccess {
 		return errors.Errorf("failed to %s %q: got response with status %q and message %q", operationName, targetName, response.GetStatus(), response.GetMessage())
@@ -379,11 +362,10 @@ func validateResponseStatus(response runtimehooksv1.ResponseObject, operationNam
 }
 
 // UpToDateResult carries the current and desired objects of one control plane Machine that is not up
-// to date, the counterpart of the UpToDateResult KubeadmControlPlane builds before it decides between
-// an in-place update and a rollout.
+// to date.
 //
 // A nil DesiredInfraMachine or DesiredTalosConfig means the objects the in-place update would write
-// could not be computed, which makes the Machine roll out like today.
+// could not be computed, which makes the Machine roll out.
 type UpToDateResult struct {
 	DesiredMachine      *clusterv1.Machine
 	CurrentInfraMachine *unstructured.Unstructured
@@ -392,13 +374,12 @@ type UpToDateResult struct {
 	DesiredTalosConfig  *cabptv1.TalosConfig
 }
 
-// tryInPlaceUpdate decides between an in-place update and the scale down that rolls a Machine out,
-// following KubeadmControlPlane's tryInPlaceUpdate.
+// tryInPlaceUpdate decides between an in-place update and the scale down that rolls a Machine out.
 //
-// It returns fallbackToScaleDown, which tells the caller to delete the Machine as today. Once the
-// UpdateInProgressAnnotation is written the in-place update is in progress and the Machine is never
-// rolled out for that change: canUpdateMachine is only called again if writing the annotation or the
-// scale down itself fails.
+// It returns fallbackToScaleDown, which tells the caller to delete the Machine. Once the
+// UpdateInProgressAnnotation is written the in-place update is in progress and the Machine is not rolled
+// out for that change: canUpdateMachine is only called again if writing the annotation or the scale down
+// fails.
 func (r *TalosControlPlaneReconciler) tryInPlaceUpdate(
 	ctx context.Context,
 	controlPlane *ControlPlane,

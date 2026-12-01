@@ -1,18 +1,14 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-// The in-place update hooks the CACPPT manager serves for Talos machines.
+// Package inplaceupdate serves the in-place update hooks of the Talos control-plane provider.
 //
-// It answers CanUpdateMachine and UpdateMachine for a single Machine and CanUpdateMachineSet
-// for the worker Machines of a MachineDeployment. A TalosConfig change is handled in place
-// only when it is a machine configuration change that Talos accepts with ApplyConfiguration
-// mode ApplyConfigurationRequest_NO_REBOOT after a DryRun. A Kubernetes version change is
-// handled in place as well, one component at a time the way talosctl upgrade-k8s does it: the
-// control-plane components of a control-plane Machine, the kubelet of a worker Machine.
-// Everything else - a Talos version change, a Kubernetes version change that is not the next
-// minor version, an infrastructure change, or a change Talos says needs a reboot - gets no
-// patch, so Cluster API rolls the machine out.
+// CanUpdateMachine and UpdateMachine handle one Machine, CanUpdateMachineSet the worker
+// Machines of a MachineDeployment. A TalosConfig change is handled in place only when Talos
+// applies it with mode ApplyConfigurationRequest_NO_REBOOT after a DryRun; a Kubernetes
+// version change is staged one component at a time. Everything else gets no patch, so
+// Cluster API rolls the machine out.
 package inplaceupdate
 
 import (
@@ -37,37 +33,26 @@ import (
 )
 
 const (
-	// DefaultRetryAfterSeconds is how long UpdateMachine asks Cluster API to wait before it
-	// looks at the machine again after applying a configuration.
+	// DefaultRetryAfterSeconds is how long a hook asks Cluster API to wait before it calls
+	// UpdateMachine on the same machine again.
 	DefaultRetryAfterSeconds = 10
 
-	// DefaultRequestTimeout is the budget a hook request has for the calls to the Talos API when
-	// the request carries no deadline of its own. Cluster API calls a hook with the timeout of its
-	// handler registration - DefaultHandlersTimeoutSeconds when the registration sets none - so the
-	// budget stays below that timeout: a node that does not answer returns its refusal inside the
-	// deadline instead of running the call past it.
+	// DefaultRequestTimeout is the Talos call budget of a hook request without a deadline of its
+	// own, kept below the timeout Cluster API uses for the hook registration.
 	DefaultRequestTimeout = time.Duration(runtimehooksv1.DefaultHandlersTimeoutSeconds-1) * time.Second
 
-	// answerMargin is the time a hook request keeps free to write its answer. When the request
-	// already carries the caller's deadline, its Talos calls end this much before the deadline, so
-	// the answer of a hook is read by the caller rather than lost to a timed out call.
+	// answerMargin is the time a request keeps free to write its answer.
 	answerMargin = time.Second
 
-	// talosConfigSecretName is the name of the secret the bootstrap provider stores the
-	// talosconfig of a cluster under: clusterName + "-talosconfig".
+	// talosConfigSecretName is the suffix of the secret holding a cluster's talosconfig.
 	talosConfigSecretName = "-talosconfig"
 
-	// talosConfigSecretKey is the key the bootstrap provider writes the talosconfig under in
-	// that secret.
+	// talosConfigSecretKey is the key the talosconfig is written under in that secret.
 	talosConfigSecretKey = "talosconfig"
 )
 
 // rebootRequiredConfigPaths are the machine configuration keys Talos can only change by booting
-// the node again: the machine install image and the cluster identity. They are the cheap guard in
-// front of the DryRun, so these changes never need to reach a node. Every other change, in any
-// document of the machine configuration, is decided by the DryRun with mode
-// ApplyConfigurationRequest_NO_REBOOT, which is the authoritative answer: whether Talos applies a
-// given change live depends on the Talos version the node runs.
+// the node again; every other change is decided by the DryRun.
 var rebootRequiredConfigPaths = []string{
 	"/machine/install",
 	"/cluster/id",
@@ -84,31 +69,21 @@ type Handler struct {
 	manifestSyncer ManifestSyncer
 
 	// newApplier builds the applier that talks to a machine with the talosconfig of its cluster.
-	// NewHandler sets it to NewTalosApplier; a test hands in a fake node, the way manifestSyncer
-	// already is.
 	newApplier func(clusterName string, config *talosconfig.Config) Applier
 
 	// manifestsSynced marks the clusters and Kubernetes versions whose bootstrap manifests were
-	// already synced to the workload cluster. The sync is decided from the state of the control
-	// plane, not from a flag recorded by CanUpdateMachine, so a restart of the provider in the
-	// middle of an upgrade does not skip it; the map only avoids repeating a sync that is
-	// idempotent anyway.
+	// synced, so an idempotent sync is not repeated.
 	manifestsSynced   map[string]bool
 	manifestsSyncedMu sync.Mutex
 }
 
-// NewHandler builds the handlers the CACPPT manager serves. client is the manager's client of the
-// management cluster: every hook reads the Machine it is called for, the addresses its
-// infrastructure provider reported in the Machine status and the talosconfig secret the bootstrap
-// provider created for the Machine's cluster. The rules the handlers need are the ones the control
-// plane controller already declares in config/rbac/role.yaml (secrets, machines and
-// machines/status, clusters).
+// NewHandler builds the in-place update hooks for the machines of the clusters the manager
+// manages. client is the manager's client of the management cluster.
 func NewHandler(client client.Client, log logr.Logger) *Handler {
 	return newHandler(NewKubeMetadataReader(client), log, DefaultRequestTimeout, nil)
 }
 
-// newHandler builds a handler with a given metadata reader and applier factory. The factory is nil
-// in production, where NewTalosApplier talks to the node; a test replaces it with a fake node.
+// newHandler builds a handler with a given metadata reader and applier factory.
 func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration, applierFor func(clusterName string, config *talosconfig.Config) Applier) *Handler {
 	if timeout <= 0 {
 		timeout = DefaultRequestTimeout
@@ -130,11 +105,8 @@ func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration,
 	}
 }
 
-// requestContext bounds the work of one hook request so the hook answers within the timeout Cluster
-// API calls it with: the deadline the request carries, less the margin needed to write the answer,
-// or DefaultRequestTimeout when the request has no deadline. A node that does not answer then
-// returns its refusal inside the deadline instead of keeping the hook busy past it, which is what
-// makes Cluster API roll the machine out rather than retry the call.
+// requestContext bounds the work of one hook request so the hook answers within the timeout
+// Cluster API calls it with.
 func (h *Handler) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := h.timeout
 
@@ -145,9 +117,8 @@ func (h *Handler) requestContext(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, timeout)
 }
 
-// CanUpdateMachine is the CanUpdateMachine hook. It returns a patch for the TalosConfig object only
-// when the whole change is a machine configuration change that Talos applies with mode NO_REBOOT
-// after a DryRun.
+// CanUpdateMachine answers the CanUpdateMachine hook. It returns a patch only when the whole
+// change is a machine configuration change that Talos applies with mode NO_REBOOT after a DryRun.
 func (h *Handler) CanUpdateMachine(ctx context.Context, req *runtimehooksv1.CanUpdateMachineRequest, resp *runtimehooksv1.CanUpdateMachineResponse) {
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
@@ -160,8 +131,7 @@ func (h *Handler) CanUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanUpdateMachineRequest, resp *runtimehooksv1.CanUpdateMachineResponse) error {
 	machine := req.Current.Machine.Name
 
-	// A refusal answers with Success and no patch: current and desired stay different, so Cluster
-	// API rolls the Machine out.
+	// A refusal answers with Success and no patch, so Cluster API rolls the Machine out.
 	refuse := func(reason string) error {
 		h.log.Info("machine cannot be updated in place", "machine", machine, "reason", reason)
 
@@ -176,13 +146,9 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		return refuse("the infrastructure machine reference changes")
 	}
 
-	// Machine.Spec.Bootstrap is deliberately not compared: spec.bootstrap.dataSecretName is written
-	// by the Machine controller from the bootstrap config's status, so the current and the desired
-	// Machine differ there for every control-plane Machine even though nothing about the bootstrap
-	// configuration is being rolled out. Cluster API zeroes the whole bootstrap spec before
-	// comparing Machine specs. The bootstrap configuration an in-place update has to apply is the
-	// TalosConfig in req.{Current,Desired}.BootstrapConfig, compared from the rendered machine
-	// configuration below.
+	// Machine.Spec.Bootstrap is not compared: the Machine controller writes spec.bootstrap from the
+	// bootstrap config status, so it differs for every control-plane Machine. Cluster API zeroes the
+	// bootstrap spec before comparing Machine specs.
 	if !equalJSON(infraSpec(req.Current.InfrastructureMachine), infraSpec(req.Desired.InfrastructureMachine)) {
 		return refuse("the infrastructure machine spec changes")
 	}
@@ -206,22 +172,16 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 
 	config := plan.config
 
-	// A Kubernetes version change of a control-plane Machine is handled in place too, the way the
-	// in-place update hooks for KubeadmControlPlane handle it. The Machine patch carries
-	// spec.version, and the machine configuration the node has to accept is the rendered desired
-	// configuration with the control-plane component images patched step by step, so the DryRun
-	// below covers both changes.
+	// A Kubernetes version change is patched on the Machine and staged into the machine
+	// configuration component by component, so the DryRun below covers both.
 	if plan.versionChange {
 		status, err := applier.NodeStatus(ctx, endpoint)
 		if err != nil {
 			return err
 		}
 
-		// A Kubernetes version change of a MachineSet-owned worker Machine is planned by the
-		// MachineDeployment hook CanUpdateMachineSet and applied by UpdateMachine, which upgrades
-		// the kubelet of the node. This hook is called by the control plane controllers, so a node
-		// that runs no control-plane component gets no patch here and Cluster API keeps the
-		// MachineSet's own rollout planning in charge of it.
+		// A worker Machine is planned by CanUpdateMachineSet, so a node without control-plane
+		// components gets no patch here.
 		if !status.hasControlPlane() {
 			return refuse("the machine runs no control-plane components")
 		}
@@ -232,8 +192,7 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		}
 	}
 
-	// The owner's condition: only a change the node accepts with mode
-	// ApplyConfigurationRequest_NO_REBOOT after a DryRun is handled in place.
+	// Only a change the node accepts with mode NO_REBOOT after a DryRun is handled in place.
 	reason, err := h.dryRunReason(ctx, applier, endpoint, config)
 	if err != nil {
 		return err
@@ -272,12 +231,10 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 	return nil
 }
 
-// UpdateMachine is the UpdateMachine hook. It applies the machine configuration with mode NO_REBOOT
-// and is idempotent: a second call with the same desired configuration reports the update as
-// completed. When the node runs Kubernetes components, the configuration applied is the staged one
-// and the update is completed only when the node reports every Kubernetes component it runs - the
-// control-plane components of a control-plane Machine, the kubelet of a worker Machine - at the
-// Machine's version.
+// UpdateMachine applies the machine configuration with mode NO_REBOOT. It is idempotent: a call
+// on a node that already has the configuration reports the update as completed. A node running
+// Kubernetes components is upgraded one component at a time and the update completes only when all
+// of them are at the Machine's version.
 func (h *Handler) UpdateMachine(ctx context.Context, req *runtimehooksv1.UpdateMachineRequest, resp *runtimehooksv1.UpdateMachineResponse) {
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
@@ -290,8 +247,8 @@ func (h *Handler) UpdateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateMachineRequest, resp *runtimehooksv1.UpdateMachineResponse) error {
 	machine := req.Desired.Machine.Name
 
-	// CanUpdateMachine already rendered this configuration, so the same render is used here; a
-	// failure is a real error rather than a reason to roll the machine out.
+	// CanUpdateMachine rendered this configuration, so the render is reused; a failure here is a
+	// real error, not a reason to roll the machine out.
 	spec, err := talosConfigSpec(req.Desired.BootstrapConfig)
 	if err != nil {
 		return err
@@ -305,13 +262,9 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		return err
 	}
 
-	// metadataFrom is set but the metadata secret the infrastructure provider (Metal3/CAPM3)
-	// writes after the bootstrap data does not exist yet, so the rendered configuration is the
-	// phase-1 one: it lacks every strategic patch that still contains a template expression.
-	// Applying it would push a machine configuration to the node that is missing the patches its
-	// metadata renders. The update is reported as in progress instead, so Cluster API calls the
-	// hook again once the metadata is there, and the Machine is neither updated with a partial
-	// configuration nor rolled out.
+	// metadataFrom is set but the metadata secret the infrastructure provider writes after the
+	// bootstrap data does not exist yet, so the rendered configuration lacks the strategic patches
+	// its templates read. The update stays in progress until the metadata is there.
 	if metadataPending {
 		h.log.Info("the metadata of the machine configuration is not available yet, so the machine configuration is not applied", "machine", machine, "retryAfterSeconds", DefaultRetryAfterSeconds)
 		resp.RetryAfterSeconds = DefaultRetryAfterSeconds
@@ -329,11 +282,8 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		return err
 	}
 
-	// A node that runs Kubernetes components is upgraded one component at a time, in the order
-	// upgradeComponents defines: the control-plane components of a control-plane Machine, the
-	// kubelet of a worker Machine, which is the component talosctl upgrade-k8s patches on a node
-	// without control-plane components. A node that runs no Kubernetes component yet - a machine
-	// whose bootstrap has not started - gets the plain machine configuration applied.
+	// A node running Kubernetes components is upgraded one component at a time, in the order
+	// upgradeComponents defines; a node with no Kubernetes component gets the plain configuration.
 	target := req.Desired.Machine.Spec.Version
 	staged := target != "" && status.hasKubernetes()
 
@@ -391,23 +341,14 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 	return nil
 }
 
-// syncManifests syncs the bootstrap manifests a node rendered for the target Kubernetes version to
-// the workload cluster, once per cluster and version, and only for an update that changes the
-// Kubernetes version. It reports how long the Machine has to wait and whether its update is complete.
+// syncManifests syncs the bootstrap manifests a node rendered for the target Kubernetes version to the
+// workload cluster, once per cluster and version. It returns the retry delay and whether the Machine's
+// update is complete.
 //
-// Whether the sync is needed is read from the control plane and from the kube-proxy DaemonSet of
-// the workload cluster, never from anything CanUpdateMachine recorded or from a progress message an
-// earlier hook call reported: neither a restart of the provider nor a hook call that failed before
-// the sync can skip it. The sync runs on the control-plane Machine whose peers are already at the
-// target version, the
-// last one triggered: the trigger rolls in-place updates out one Machine at a time and waits for the
-// Machine that is in progress before it triggers the next one, and Success with a retry means "update
-// in progress". Holding the first Machine open until its peers reach the target would mean the peers
-// are never triggered, no Machine ever becomes the last one, and the control plane stalls with one
-// Machine in progress. A Machine whose peers are not there yet is simply done: its own update is
-// complete and the rollout continues. A peer that cannot be read at all is not a peer that is not at
-// the target: the sync is not skipped for it, the Machine stays in progress and Cluster API calls the
-// hook again.
+// The decision is read from the control plane and the kube-proxy DaemonSet, not from a previous hook call,
+// so neither a provider restart nor a failed call skips the sync. The sync runs on the control-plane Machine
+// whose peers are already at the target: the trigger updates one Machine at a time, so holding the first open
+// until its peers catch up would stall the rollout. A peer that cannot be read keeps the update in progress.
 func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, talosVersion, endpoint, target string, applier Applier) (int32, bool, error) {
 	if h.manifestSyncer == nil {
 		return 0, true, nil
@@ -416,8 +357,7 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 	// The sync of one Kubernetes version of one cluster happens exactly once.
 	key := machine.Namespace + "/" + machine.Spec.ClusterName + "/" + target
 
-	// The mutex guards the map only. The peers are read outside the lock: a node that answers
-	// slowly must not block the hook of every other machine.
+	// The mutex guards the map only: a slow node must not block the hook of another machine.
 	h.manifestsSyncedMu.Lock()
 	alreadySynced := h.manifestsSynced[key]
 	h.manifestsSyncedMu.Unlock()
@@ -427,9 +367,8 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 	}
 
 	if reader, ok := h.metadata.(ControlPlaneMachineReader); ok {
-		// A peer whose state cannot be determined at all - its Machine cannot be read, it has no
-		// address, or its node does not answer - keeps the update in progress instead of skipping a
-		// sync the control plane has not finished.
+		// A peer whose Kubernetes version cannot be read keeps the update in progress rather than
+		// skipping a sync the control plane has not finished.
 		retry := func(reason string) (int32, bool, error) {
 			h.log.Info("the Kubernetes version of a control-plane machine cannot be read, so the bootstrap manifests are not synced yet", "machine", machine.Name, "version", target, "reason", reason)
 
@@ -464,8 +403,7 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 		}
 	}
 
-	// The kubeconfig of the workload cluster is the one Cluster API stores in the secret named
-	// <cluster>-kubeconfig, under the key secret.KubeconfigDataName.
+	// The workload cluster kubeconfig is the secret Cluster API names <cluster>-kubeconfig.
 	kubeconfigName := secret.Name(machine.Spec.ClusterName, secret.Kubeconfig)
 
 	kubeconfigData, err := h.metadata.Secret(ctx, machine.Namespace, kubeconfigName)
@@ -482,15 +420,9 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 		return 0, false, errors.Errorf("the kubeconfig secret %q of cluster %q has no key %q", kubeconfigName, machine.Spec.ClusterName, secret.KubeconfigDataName)
 	}
 
-	// Only an update that changes the Kubernetes version syncs the bootstrap manifests, as
-	// talosctl upgrade-k8s syncs them only as part of a Kubernetes upgrade. The hook is called
-	// again until it reports the Machine done, and by then the node's components are at the
-	// target whether the update changed the version or not, so the decision comes from the
-	// workload cluster: its kube-proxy DaemonSet carries the Kubernetes version the bootstrap
-	// manifests last synced. The progress message of the Machine's Updating condition cannot
-	// carry that decision - Cluster API replaces it with "UpdateMachine hook failed: please
-	// check controller logs for errors" whenever a hook call fails - while a failed call
-	// cannot change the DaemonSet either.
+	// Only a Kubernetes version upgrade syncs the bootstrap manifests. The decision comes from the
+	// workload cluster, whose kube-proxy DaemonSet carries the version the manifests last synced:
+	// Cluster API replaces the Updating condition message of the Machine when a hook call fails.
 	proxyImage, err := h.manifestSyncer.KubernetesVersion(ctx, kubeconfig)
 	if err != nil {
 		return 0, false, errors.Wrapf(err, "reading the Kubernetes version of the workload cluster of cluster %q", machine.Spec.ClusterName)
@@ -507,10 +439,8 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 		return 0, false, errors.Wrapf(err, "reading the bootstrap manifests of machine %q", machine.Name)
 	}
 
-	// kube-proxy is the last manifest a sync applies: its image is what the next hook call reads
-	// to decide whether the manifests were synced, so a sync that stops on an earlier manifest
-	// leaves that marker at the old version and the retry syncs again instead of completing the
-	// update with half of the manifests applied.
+	// kube-proxy is applied last: its image is the marker the next hook call reads, so a sync that
+	// stopped on an earlier manifest is still visible as unfinished.
 	objects = kubeProxyLast(objects)
 
 	h.manifestsSyncedMu.Lock()
@@ -549,10 +479,7 @@ func kubeProxyLast(objects []*unstructured.Unstructured) []*unstructured.Unstruc
 }
 
 // rebootRequiredReason returns the first machine configuration path in the diff that Talos can only
-// apply after a reboot. It matches the machine install image and the cluster identity of the
-// machine and cluster documents and nothing else: every other change, in any document of the
-// machine configuration, is decided by the DryRun of the node, whose Talos version says whether it
-// accepts the change with mode ApplyConfigurationRequest_NO_REBOOT.
+// apply after a reboot.
 func rebootRequiredReason(ops []jsonPatchOp) string {
 	for _, op := range ops {
 		for _, prefix := range rebootRequiredConfigPaths {
@@ -577,25 +504,17 @@ type inPlacePlan struct {
 	// in place.
 	reason string
 
-	// versionChange is true when the Kubernetes version of the Machine or MachineSet changes, which
-	// the hook patches on the Machine resp. the MachineSet template.
+	// versionChange is true when the Kubernetes version changes.
 	versionChange bool
 }
 
 // planInPlaceUpdate is the pipeline both CanUpdate hooks share: it decodes the machine configuration
-// spec of the current and the desired bootstrap configuration object of the request, renders the
-// machine configuration the way the bootstrap provider builds it, diffs it and runs the cheap reboot
-// guard. CanUpdateMachine passes the Machines of its request; CanUpdateMachineSet of
-// pkg/inplaceupdate/machineset.go passes a live Machine of the machine set with the Kubernetes
-// version the template describes, or the Machine its template describes when the machine set has no
-// Machines.
+// spec of the current and the desired bootstrap object, renders the machine configuration the way
+// the bootstrap provider builds it, diffs it and runs the reboot guard.
 //
-// The machine configuration of a TalosConfig is not its spec: it is the generated or supplied base
-// configuration with the configuration patches and the strategic patches applied, exactly as the
-// bootstrap provider builds it. A configuration the hooks cannot render - a generated configuration
-// without access to the cluster secrets, a Machine whose metadata is not available yet - is answered
-// with Success and no patch, which leaves current and desired different and makes Cluster API roll
-// the Machine out; answering with Failure would turn the call into an error.
+// The machine configuration of a TalosConfig is not its spec: it is the base configuration with the
+// configuration and strategic patches applied. A configuration the hooks cannot render is answered
+// with Success and no patch, which makes Cluster API roll the Machine out.
 func (h *Handler) planInPlaceUpdate(
 	ctx context.Context,
 	current, desired runtime.RawExtension,
@@ -637,9 +556,8 @@ func (h *Handler) planInPlaceUpdate(
 	}
 
 	if len(ops) == 0 && currentVersion == desiredVersion {
-		// A rendering whose metadata was pending leaves out every strategic patch that still
-		// contains a template expression, so the two configurations only look equal: the change is
-		// not known, and the hook must not claim that the machine configuration does not change.
+		// A rendering with pending metadata leaves out the strategic patches that still contain a
+		// template expression, so the configurations only look equal.
 		if currentMetadataPending || desiredMetadataPending {
 			return inPlacePlan{reason: "the metadata of the machine configuration is not available yet"}, nil
 		}
@@ -650,11 +568,8 @@ func (h *Handler) planInPlaceUpdate(
 	return inPlacePlan{ops: ops, config: desiredConfig, versionChange: currentVersion != desiredVersion}, nil
 }
 
-// dryRunReason is the rule of the in-place hooks: a machine configuration change is handled in place
-// only when a node accepts it with mode ApplyConfigurationRequest_NO_REBOOT after a DryRun. It asks
-// the node about config and returns why the change has to roll out, or "" when the node accepts it.
-// An error is a failure of the DryRun call itself, which the caller turns into a hook failure or a
-// rollout reason.
+// dryRunReason returns why a machine configuration change has to roll out, or "" when the node
+// accepts it with mode ApplyConfigurationRequest_NO_REBOOT after a DryRun.
 func (h *Handler) dryRunReason(ctx context.Context, applier Applier, endpoint string, config []byte) (string, error) {
 	status, err := applier.DryRun(ctx, endpoint, config)
 	if err != nil {
@@ -669,11 +584,8 @@ func (h *Handler) dryRunReason(ctx context.Context, applier Applier, endpoint st
 }
 
 // node returns the Talos API address of a machine and the applier that reaches it with the
-// talosconfig the bootstrap provider created for the machine's cluster. Cluster API copies the
-// addresses of the infrastructure machine into the Machine status, but a hook request carries only
-// the spec of the objects, so the address is read from the Machine in the management cluster. There
-// is no address setting of the ExtensionConfig and no --endpoint flag to fall back to: a Machine
-// whose infrastructure provider has not reported an address cannot be updated in place.
+// talosconfig the bootstrap provider created for its cluster. A hook request carries only the specs
+// of the objects, so the address is read from the Machine in the management cluster.
 func (h *Handler) node(ctx context.Context, machine clusterv1.Machine) (string, Applier, error) {
 	address, err := h.machineAddress(ctx, machine)
 	if err != nil {
@@ -692,8 +604,7 @@ func (h *Handler) node(ctx context.Context, machine clusterv1.Machine) (string, 
 	return address, h.newApplier(machine.Spec.ClusterName, config), nil
 }
 
-// clusterTalosConfig reads the talosconfig the bootstrap provider keeps for a cluster: the secret
-// named <cluster>-talosconfig, with the talosconfig under the key "talosconfig".
+// clusterTalosConfig reads the talosconfig the bootstrap provider keeps for a cluster.
 func (h *Handler) clusterTalosConfig(ctx context.Context, namespace, clusterName string) (*talosconfig.Config, error) {
 	name := clusterName + talosConfigSecretName
 
@@ -724,10 +635,8 @@ func (h *Handler) machineAddress(ctx context.Context, machine clusterv1.Machine)
 	return pickMachineAddress(addresses), nil
 }
 
-// pickMachineAddress returns the address a hook reaches the node's Talos API at: the internal
-// address the infrastructure provider reported, since Talos serves its API on the node's own
-// network, falling back to any address the provider reported. TalosEndpoint is the rule every Talos
-// API endpoint in the provider is built with, so the link-local rule exists once in the provider.
+// pickMachineAddress returns the address a hook reaches the Talos API at: the internal address the
+// infrastructure provider reported, since Talos serves its API on the node's own network.
 func pickMachineAddress(addresses []clusterv1.MachineAddress) string {
 	for _, preferred := range []clusterv1.MachineAddressType{clusterv1.MachineInternalIP, clusterv1.MachineInternalDNS} {
 		for _, address := range addresses {
@@ -749,11 +658,8 @@ func pickMachineAddress(addresses []clusterv1.MachineAddress) string {
 // TalosEndpoint returns the address to use as a Talos API endpoint, and false if the address cannot
 // be one.
 //
-// Link-local addresses are skipped: they are only reachable on the link of the node, and an IPv6
-// link-local address carries a zone (e.g. "fe80::1%eth0") that is not valid in the gRPC target the
-// Talos client builds from its endpoints, so a single one of them breaks the client for every
-// endpoint. Infrastructure providers such as Metal3 report them in the Machine addresses. Addresses
-// that are not IPs (host names) are kept as they are.
+// Link-local addresses are skipped: they are reachable only on the node's own link, and an IPv6
+// link-local address carries a zone that is invalid in the gRPC target the Talos client builds.
 func TalosEndpoint(address string) (string, bool) {
 	if address == "" {
 		return "", false
@@ -772,16 +678,13 @@ func TalosEndpoint(address string) (string, bool) {
 }
 
 // renderMachineConfig builds the machine configuration a TalosConfig describes with the bootstrap
-// provider's exported pkg/machineconfig: the base configuration, then ApplyPatches for the RFC 6902
-// configPatches and the strategicPatches, whose templates are rendered with the data the metadata
-// secret, the Cluster, the Machine and the templateVariables provide. The hooks gather only the
-// inputs and pass them, so the rendered configuration is identical to what the bootstrap controller
-// writes.
+// provider's pkg/machineconfig: the base configuration, then the configPatches and strategicPatches,
+// with their templates rendered from the metadata secret, the Cluster, the Machine and the
+// templateVariables.
 //
 // The second return value reports that metadataFrom is set but the metadata secret does not exist
-// yet: the configuration is then the phase-1 configuration of the two-phase bootstrap, missing the
-// patches the metadata renders. It is complete enough to diff and to patch an object with, but it
-// must never be applied to a node - see UpdateMachine.
+// yet: the configuration is missing the patches the metadata renders and must not be applied to a
+// node.
 func (h *Handler) renderMachineConfig(ctx context.Context, spec cabptv1beta1.TalosConfigSpec, machine clusterv1.Machine) ([]byte, bool, error) {
 	base, standardPatches, err := h.machineConfigBase(ctx, spec, machine)
 	if err != nil {

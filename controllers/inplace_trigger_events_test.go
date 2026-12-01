@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 package controllers
 
@@ -19,7 +19,6 @@ import (
 )
 
 // deferredWrite records one DeferNextReconcileUntilCacheUpToDate call, the cache wait
-// KubeadmControlPlane performs after an in-place update is triggered.
 type deferredWrite struct {
 	reconciledObject string
 	writtenKind      string
@@ -42,7 +41,6 @@ func (c *recordingController) DeferNextReconcileUntilCacheUpToDate(reconciledObj
 	})
 }
 
-// Test_triggerInPlaceUpdateEventAndCacheWait checks the two parts KubeadmControlPlane adds around the
 // trigger writes: the SuccessfulStartInPlaceUpdate event and the
 // wait for the cache to observe the Machine the trigger wrote.
 func Test_triggerInPlaceUpdateEventAndCacheWait(t *testing.T) {
@@ -82,7 +80,6 @@ func Test_triggerInPlaceUpdateEventAndCacheWait(t *testing.T) {
 
 	g.Expect(r.triggerInPlaceUpdate(ctx, controlPlane, machine, result)).To(Succeed())
 
-	// The event KubeadmControlPlane emits when the in-place update is triggered.
 	event := <-recorder.Events
 	g.Expect(event).To(ContainSubstring("Normal"))
 	g.Expect(event).To(ContainSubstring("SuccessfulStartInPlaceUpdate"))

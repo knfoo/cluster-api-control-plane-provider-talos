@@ -28,7 +28,6 @@ import (
 )
 
 // hookRuntimeClient is the counterpart of the fake RuntimeClient of Cluster API's Runtime SDK that
-// KubeadmControlPlane uses in its canUpdateMachine tests. It answers both GetAllExtensions and
 // CallExtension.
 type hookRuntimeClient struct {
 	handlers []string
@@ -144,7 +143,6 @@ func testUpToDateResult() UpToDateResult {
 	}
 }
 
-// TestCanUpdateMachineIgnoresFieldsTheMachineControllerWrites mirrors KubeadmControlPlane: the
 // Machine spec is compared after cleanupMachineSpecForDiff, so a
 // field the Machine controller writes on the current Machine, such as bootstrap.dataSecretName, does not
 // force a rollout when the extension only patches the TalosConfig.
@@ -180,7 +178,6 @@ func TestCanUpdateMachineIgnoresFieldsTheMachineControllerWrites(t *testing.T) {
 	g.Expect(r.RuntimeClient.(*hookRuntimeClient).callExtensionCalls).To(Equal(1))
 }
 
-// TestCanUpdateMachineHookCall mirrors the canUpdateMachine cases of KubeadmControlPlane's
 // inplace_canupdatemachine_test.go: no patch is a rollout, patches that make the current objects equal
 // the desired ones are an in-place update, patches that leave a difference are a rollout, and a failed
 // hook call is an error.
@@ -263,7 +260,6 @@ func TestCanUpdateMachineHookCall(t *testing.T) {
 
 			result := testUpToDateResult()
 			if tt.alreadyEqual {
-				// As in KubeadmControlPlane's canUpdateMachine tests: the current and the desired
 				// objects are equal, so an extension that returns no patch answers true.
 				result.DesiredInfraMachine.Object["spec"] = result.CurrentInfraMachine.Object["spec"]
 				result.DesiredTalosConfig.Spec = *result.CurrentTalosConfig.Spec.DeepCopy()
@@ -307,8 +303,7 @@ func TestCanUpdateMachineNilObjects(t *testing.T) {
 	g.Expect(r.RuntimeClient.(*hookRuntimeClient).callExtensionCalls).To(Equal(0))
 }
 
-// TestCanUpdateMachineInfraMachineWithoutDryRun covers the deviation from KubeadmControlPlane: the
-// InfraMachine is compared without the SSA dry-run KubeadmControlPlane uses for defaulting. An
+// TestCanUpdateMachineInfraMachineWithoutDryRun compares the InfraMachine without an SSA dry run: an
 // InfraMachine whose spec carries fields the infrastructure
 // provider wrote is still matched when the extension patches them.
 func TestCanUpdateMachineInfraMachineWithoutDryRun(t *testing.T) {
@@ -330,7 +325,7 @@ func TestCanUpdateMachineInfraMachineWithoutDryRun(t *testing.T) {
 			response: runtimehooksv1.CanUpdateMachineResponse{
 				BootstrapConfigPatch: jsonPatch(`[{"op":"replace","path":"/spec/data","value":"desired-machine-config"}]`),
 				// The extension patches the InfraMachine so the provider-written fields match the
-				// desired object, which the fork compares without the SSA dry-run KCP uses.
+				// desired object, compared without an SSA dry run.
 				InfrastructureMachinePatch: jsonPatch(`[{"op":"replace","path":"/spec/image","value":"image-desired"},{"op":"remove","path":"/spec/instanceID"},{"op":"remove","path":"/spec/ready"}]`),
 			},
 		},
@@ -346,7 +341,7 @@ func TestCanUpdateMachineInfraMachineWithoutDryRun(t *testing.T) {
 // provider holds it: the API server object carries providerID and the ready flag the provider wrote,
 // while the InfraMachine computed from the InfraMachine template carries neither. Only the TalosConfig
 // changed, so the extension returns a patch for the TalosConfig and none for the InfraMachine, and the
-// Machine is still updated in place instead of rolled out.
+// Machine is updated in place.
 func TestCanUpdateMachineInfraMachineProviderWrittenFields(t *testing.T) {
 	g := NewWithT(t)
 
@@ -415,7 +410,6 @@ func (c *applyConflictClient) Apply(ctx context.Context, obj runtime.ApplyConfig
 // infrastructure provider owns fields of the InfraMachine it wrote, such as spec.dataTemplate, and an
 // InfraMachine dry-run apply without force ownership fails with a conflict, which turns the
 // CanUpdateMachine request into an error and leaves the Machine neither updated in place nor rolled
-// out. KubeadmControlPlane dry-runs the InfraMachine with force ownership, and so does this provider.
 func TestCanUpdateMachineDryRunForcesOwnershipOnTheInfraMachine(t *testing.T) {
 	g := NewWithT(t)
 
@@ -458,8 +452,8 @@ func TestCanUpdateMachineDryRunForcesOwnershipOnTheInfraMachine(t *testing.T) {
 	g.Expect(r.RuntimeClient.(*hookRuntimeClient).callExtensionCalls).To(Equal(1))
 }
 
-// TestCanUpdateMachineRequestIsCleanedUp checks that the request carries only the GVK, metadata and
-// spec of the objects, the cleanup KubeadmControlPlane applies before calling the hook.
+// TestCanUpdateMachineRequestIsCleanedUp checks that the request carries only the GVK, metadata and spec of
+// the objects: the status of the current TalosConfig is dropped and its labels are those of the Machine.
 func TestCanUpdateMachineRequestIsCleanedUp(t *testing.T) {
 	g := NewWithT(t)
 
@@ -483,7 +477,7 @@ func TestCanUpdateMachineRequestIsCleanedUp(t *testing.T) {
 	g.Expect(currentTalosConfig["metadata"].(map[string]any)["labels"]).To(Equal(map[string]any{"cluster.x-k8s.io/cluster-name": "test-cluster"}))
 }
 
-// TestCallExtensionURLAndTLS checks the fork's copy of the Runtime SDK call: the URL is built from the
+// TestCallExtensionURLAndTLS checks the Runtime SDK call: the URL is built from the
 // ExtensionConfig clientConfig and the https call validates the extension certificate against its caBundle.
 func TestCallExtensionURLAndTLS(t *testing.T) {
 	g := NewWithT(t)

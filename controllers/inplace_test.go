@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	. "github.com/onsi/gomega"
 	"github.com/go-logr/logr"
+	. "github.com/onsi/gomega"
 	"github.com/pkg/errors"
 	cabptv1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1alpha3"
 	controlplanev1 "github.com/siderolabs/cluster-api-control-plane-provider-talos/api/v1beta1"
@@ -23,9 +23,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/utils/ptr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	utilfeature "k8s.io/component-base/featuregate/testing"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimecatalog "sigs.k8s.io/cluster-api/api/runtime/catalog"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
@@ -63,7 +63,6 @@ func (f *fakeRuntimeClient) CallExtension(_ context.Context, _ runtimecatalog.Ho
 	return nil
 }
 
-// TestCanUpdateMachine mirrors KubeadmControlPlane's canUpdateMachine test cases: the feature gate,
 // zero extensions and more than one extension.
 func TestCanUpdateMachine(t *testing.T) {
 	machine := &clusterv1.Machine{
@@ -158,8 +157,8 @@ func TestCanUpdateMachine(t *testing.T) {
 	}
 }
 
-// TestRuntimeClientGetAllExtensions checks the extension lookup the fork mirrors from Cluster API,
-// reading the ExtensionConfig objects the Runtime SDK registers.
+// TestRuntimeClientGetAllExtensions checks the extension lookup, reading the ExtensionConfig objects
+// the Runtime SDK registers.
 func TestRuntimeClientGetAllExtensions(t *testing.T) {
 	g := NewWithT(t)
 
@@ -349,7 +348,6 @@ func fullUpToDateResult() UpToDateResult {
 	}
 }
 
-// Test_tryInPlaceUpdate mirrors the tryInPlaceUpdate test of KubeadmControlPlane: the decision and the
 // trigger are overridden, and the test checks that a Machine that cannot be
 // updated in place falls back to the scale down that rolls it out, while one that can is triggered.
 func Test_tryInPlaceUpdate(t *testing.T) {
@@ -491,7 +489,6 @@ func rollingUpdateControlPlane(machines []*clusterv1.Machine) (*clusterv1.Cluste
 
 // TestReconcileMachinesWaitsForInProgressInPlaceUpdate checks that the reconciler does not start an
 // in-place update for every Machine that is not up to date, one per reconcile, which would mark all
-// control plane Machines in progress at the same time. KubeadmControlPlane waits for the update in
 // progress to finish before rolling out the next Machine; without that wait a second Machine is
 // triggered while the first is still being updated.
 func TestReconcileMachinesWaitsForInProgressInPlaceUpdate(t *testing.T) {
@@ -537,11 +534,9 @@ func TestReconcileMachinesWaitsForInProgressInPlaceUpdate(t *testing.T) {
 	g.Expect(controlPlane.MachinesToCompleteInPlaceUpdate().Names()).To(Equal([]string{"cp-1"}))
 }
 
-// TestReconcileMachinesCompletesInterruptedInPlaceUpdateTrigger covers the reentrancy step of
-// KubeadmControlPlane: if triggerInPlaceUpdate failed after writing the UpdateInProgressAnnotation and
-// before marking the
-// UpdateMachine hook pending, the next reconcile completes the trigger instead of waiting forever for an
-// update that never started.
+// TestReconcileMachinesCompletesInterruptedInPlaceUpdateTrigger covers the reentrancy step: a Machine that
+// carries the UpdateInProgressAnnotation without a pending UpdateMachine hook has its trigger completed before
+// the control plane starts new in-place updates.
 func TestReconcileMachinesCompletesInterruptedInPlaceUpdateTrigger(t *testing.T) {
 
 	g := NewWithT(t)

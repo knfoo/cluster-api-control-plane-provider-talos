@@ -144,8 +144,8 @@ func (r *TalosControlPlaneReconciler) controlPlaneChecks(
 	controlPlane *ControlPlane,
 	excludeFor ...*clusterv1.Machine,
 ) (ctrl.Result, bool, *clusterv1.Machine) {
-	// KubeadmControlPlane does not delete or update a Machine in place while the control plane is already losing
-	// one, whatever Machine the operation is for: the Machine being deleted still has to leave etcd, and moving
+	// The control plane does not delete or update a Machine in place while it is already losing one,
+	// whatever Machine the operation is for: the Machine being deleted still has to leave etcd, and moving
 	// two control-plane Machines at once is more disruption than the rollout can absorb.
 	if deleting := controlPlane.Machines.Filter(collections.HasDeletionTimestamp); deleting.Len() > 0 {
 		conditions.Set(tcp, metav1.Condition{
@@ -205,7 +205,7 @@ func (r *TalosControlPlaneReconciler) controlPlaneChecks(
 
 	// The boot sequence is reported by the Talos API of every Machine separately: a node still booting is that
 	// Machine's own failure, while a call that errored names no Machine, so the control plane waits for the
-	// Talos API to recover instead of deleting a Machine the failure says nothing about. The Machines are
+	// Talos API to recover rather than deleting a Machine the failure says nothing about. The Machines are
 	// watched concurrently, each with its own timeout, so an unreachable Machine neither adds up the timeouts
 	// nor hides the state of the others.
 	machines := remaining.SortedByCreationTimestamp()

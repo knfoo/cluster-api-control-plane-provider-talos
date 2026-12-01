@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 package inplaceupdate
 
@@ -73,7 +73,6 @@ type fakeApplier struct {
 	// check which configuration a hook planned for a node.
 	dryRunConfigs []string
 	// refuses stands in for an older Talos release that rejects a configuration in
-	// immediate mode instead of reporting a reboot requirement, e.g. machine/env on
 	// Talos v1.12.
 	refuses string
 	// immediateRefusal makes the node answer the ApplyConfiguration request the way Talos
@@ -677,9 +676,9 @@ func TestCanUpdateMachineInPlaceKubernetesVersion(t *testing.T) {
 	}
 }
 
-// TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion checks that Talos, which
-// supports the Kubernetes versions around the one it ships, rolls out a jump of more than one
-// minor version, a patch version and a downgrade instead of updating them in place.
+// TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion checks that Talos, which supports the
+// Kubernetes versions around the one it ships, rolls out a jump of more than one minor version, a patch
+// version and a downgrade.
 func TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion(t *testing.T) {
 	g := NewWithT(t)
 
@@ -953,10 +952,9 @@ func TestUpdateMachineSyncsAgainAfterAFailedHookCall(t *testing.T) {
 	g.Expect(syncer.proxyImage).To(Equal("registry.k8s.io/kube-proxy:v1.34.0"))
 }
 
-// TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy covers a workload cluster
-// that runs no kube-proxy DaemonSet, because its CNI replaces the proxy. Reading the DaemonSet
-// is not an error there: the manifests give no Kubernetes version to compare against, so the
-// hook syncs them the way it did before the decision existed, instead of failing the update.
+// TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy covers a workload cluster that runs
+// no kube-proxy DaemonSet, because its CNI replaces the proxy. Reading the DaemonSet is not an error there:
+// the manifests give no Kubernetes version to compare against, so the hook syncs them.
 func TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1204,7 +1202,6 @@ func TestExtensionRBAC(t *testing.T) {
 
 // TestCanUpdateMachineRendersStrategicPatches checks that the strategicPatches of a
 // generated TalosConfig are rendered with the template data the bootstrap provider builds
-// and patched in place, instead of being refused.
 func TestCanUpdateMachineRendersStrategicPatches(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
@@ -1244,7 +1241,6 @@ func TestCanUpdateMachineRolloutForRebootRequiredRender(t *testing.T) {
 }
 
 // TestUpdateMachineNeedsAnEndpoint checks that UpdateMachine fails when the Machine status has
-// no address, instead of guessing which node to update.
 func TestUpdateMachineNeedsAnEndpoint(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
@@ -1371,8 +1367,8 @@ func dataCanUpdateRequest(clusterName, machineName string) *runtimehooksv1.CanUp
 	}
 }
 
-// TestUpdateMachineWorkerMachineCompletes checks that a Machine whose node reports only a
-// kubelet still finishes the staged apply instead of retrying forever.
+// TestUpdateMachineWorkerMachineCompletes checks that a Machine whose node reports only a kubelet still
+// completes the staged apply.
 func TestUpdateMachineWorkerMachineCompletes(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1499,7 +1495,6 @@ func TestCanUpdateMachineNoPatchForClusterIdentity(t *testing.T) {
 // is the phase-1 configuration, without the strategic patches that still contain template
 // expressions. Applying it would give the node a machine configuration that is missing the
 // patches its metadata renders, so the hook reports the update as in progress and Cluster API
-// calls the hook again instead of updating the Machine with a partial configuration.
 func TestUpdateMachineWaitsForMetadataBeforeApplyingConfiguration(t *testing.T) {
 	g := NewWithT(t)
 

@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 package controllers
 
@@ -328,10 +328,10 @@ func stabilityTestControlPlane(ctx context.Context, tcp *controlplanev1.TalosCon
 	}, nodes, nil
 }
 
-// TestUpgradeControlPlaneChecksControlPlaneStability mirrors KubeadmControlPlane's preflight checks before an
-// in-place update: the checks scaleDownControlPlane runs before deleting a control plane Machine also run
-// before tryInPlaceUpdate, the control plane waits while one of its Machines is being deleted or a Talos call
-// failed without naming a Machine, and the picked Machine is scaled down only when it is the one failing them.
+// TestUpgradeControlPlaneChecksControlPlaneStability checks the preflight of an in-place update: the checks
+// scaleDownControlPlane runs before deleting a control plane Machine also run before tryInPlaceUpdate, the
+// control plane waits while one of its Machines is being deleted or a Talos call failed without naming a
+// Machine, and the picked Machine is scaled down only when it is the one failing them.
 func TestUpgradeControlPlaneChecksControlPlaneStability(t *testing.T) {
 	tests := []struct {
 		name                    string

@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 // The CanUpdateMachineSet hook of the MachineDeployment controller, the in-place update of
 // worker Machines, and the Talos address Cluster API copies from the infrastructure machine
@@ -272,11 +272,10 @@ func TestCanUpdateMachineSetNoPatchForRolloutChanges(t *testing.T) {
 	}
 }
 
-// TestCanUpdateMachineSetNoPatchWithoutATalosConfigTemplate checks the MachineSets the
-// extension cannot patch because their bootstrap configuration is not a TalosConfigTemplate:
-// bootstrap data instead of a template, and a template of another bootstrap provider. Neither
-// is an error, so the hook answers Success with no patch, which leaves the MachineSet
-// different from its desired state and makes Cluster API roll it out.
+// TestCanUpdateMachineSetNoPatchWithoutATalosConfigTemplate checks the MachineSets the extension cannot patch
+// because their bootstrap configuration is not a TalosConfigTemplate. Bootstrap data and a template of another
+// bootstrap provider are not errors: the hook answers Success with no patch, which
+// leaves the MachineSet different from its desired state and makes Cluster API roll it out.
 func TestCanUpdateMachineSetNoPatchWithoutATalosConfigTemplate(t *testing.T) {
 	g := NewWithT(t)
 
@@ -321,8 +320,8 @@ func TestCanUpdateMachineSetNoPatchWithoutATalosConfigTemplate(t *testing.T) {
 	}
 }
 
-// machineSetWithBootstrapData builds a MachineSet whose machines carry bootstrap data
-// instead of a reference to a bootstrap config template.
+// machineSetWithBootstrapData builds a MachineSet whose machines carry bootstrap data rather than a reference
+// to a bootstrap config template.
 func machineSetWithBootstrapData(name, version, secretName string) clusterv1.MachineSet {
 	machineSet := workerMachineSet(name, version, "")
 	machineSet.Spec.Template.Spec.Bootstrap.ConfigRef = clusterv1.ContractVersionedObjectReference{}
@@ -661,11 +660,10 @@ func TestCanUpdateMachineSetPatchesWithoutALiveMachine(t *testing.T) {
 	}
 }
 
-// TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun checks that an in-place update nobody
-// DryRunned is not approved: when the Machines of the machine set cannot be read, or when
-// none of them can be reached, the hook returns no patch and Cluster API rolls the MachineSet
-// out, instead of patching the template for machines whose node was never asked whether it
-// accepts the machine configuration with mode ApplyConfigurationRequest_NO_REBOOT.
+// TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun checks that an in-place update nobody DryRunned is not
+// approved: when the Machines of the machine set cannot be read, or when none of them can be reached, the hook
+// returns no patch and Cluster API rolls the MachineSet out, because no node was asked whether it accepts the
+// machine configuration with mode ApplyConfigurationRequest_NO_REBOOT.
 func TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun(t *testing.T) {
 	g := NewWithT(t)
 
@@ -739,9 +737,7 @@ func (silentApplier) BootstrapManifests(ctx context.Context, _ string) ([]*unstr
 // hook request is bounded by the timeout Cluster API calls the hook with: the runtime client puts the
 // timeout of the handler registration in the deadline of the request context, and the Talos calls of
 // the request end inside that deadline. A node that never answers then delivers the refusal of the
-// MachineSet - Success with no patch, so Cluster API rolls it out - instead of keeping the hook busy
-// past the deadline, where the caller times out and the hook is retried instead of the MachineSet
-// being rolled out.
+// MachineSet, Success with no patch, inside the deadline.
 func TestCanUpdateMachineSetRefusesAnUnreachableNodeInsideTheHookTimeout(t *testing.T) {
 	g := NewWithT(t)
 

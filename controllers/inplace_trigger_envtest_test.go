@@ -231,9 +231,8 @@ func Test_inPlaceUpdateEnvtest(t *testing.T) {
 	}
 	g.Expect(c.Create(ctx, extensionConfig)).To(Succeed())
 
-	// The discovered extension makes the CanUpdateMachine hook answer yes; calling the hook is not part
-	// of this test, so the override seam stands in for the extension's reply, as KubeadmControlPlane's
-	// tests do.
+	// The discovered extension makes the CanUpdateMachine hook answer yes; the hook call itself is stubbed
+	// by the override seam.
 	r := &TalosControlPlaneReconciler{
 		Client: c,
 		Scheme: scheme,
@@ -246,7 +245,7 @@ func Test_inPlaceUpdateEnvtest(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(fallbackToScaleDown).To(BeFalse())
 
-	// The stub extension is discoverable through the Runtime SDK client the fork carries.
+	// The stub extension is discoverable through the Runtime SDK client.
 	handlers, err := NewRuntimeClient(c).GetAllExtensions(ctx, runtimehooksv1.UpdateMachine, machine)
 	g.Expect(err).ToNot(HaveOccurred())
 	extensionList := &runtimev1beta2.ExtensionConfigList{}

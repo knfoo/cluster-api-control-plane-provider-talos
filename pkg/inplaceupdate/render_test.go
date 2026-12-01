@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 // Rendering of the machine configuration a TalosConfig describes: a TalosConfig created
 // with generateType is generated the way the bootstrap provider generates it, and its
@@ -130,10 +130,9 @@ func TestCanUpdateMachineRendersGeneratedConfig(t *testing.T) {
 	expectNoInPlaceUpdate(g, resp, applier)
 }
 
-// TestCanUpdateMachineRolloutWithoutClusterAccess checks that a generated TalosConfig is
-// answered with Success and no patch when the manager's metadata reader cannot find the
-// cluster: it cannot generate the machine configuration, so Cluster API rolls the Machine
-// out instead of the hook call turning into an error.
+// TestCanUpdateMachineRolloutWithoutClusterAccess checks that a generated TalosConfig is answered with Success
+// and no patch when the manager's metadata reader cannot find the cluster: it cannot generate the machine
+// configuration, so Cluster API rolls the Machine out.
 func TestCanUpdateMachineRolloutWithoutClusterAccess(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
@@ -242,9 +241,8 @@ func TestCanUpdateMachineRendersStrategicPatchesOnData(t *testing.T) {
 	g.Expect(applier.dryRunRuns).To(Equal(1))
 }
 
-// TestCanUpdateMachineRolloutForTemplateError checks that a strategic patch that cannot be
-// rendered gets no patch: the extension does not guess a machine configuration, so Cluster
-// API rolls the Machine out instead of the hook call failing.
+// TestCanUpdateMachineRolloutForTemplateError checks that a strategic patch that cannot be rendered gets no
+// patch: the extension does not guess a machine configuration, so Cluster API rolls the Machine out.
 func TestCanUpdateMachineRolloutForTemplateError(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()

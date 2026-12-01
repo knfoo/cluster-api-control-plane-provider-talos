@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 //
 // RFC 6902 JSON patch helpers for the in-place update hooks: diffing a Talos machine
 // configuration, and rendering the patch the extension returns to Cluster API.
@@ -28,10 +28,8 @@ func patchOperation(op jsonpatch.Operation) jsonPatchOp {
 	return jsonPatchOp{Op: op.Operation, Path: op.Path, Value: op.Value}
 }
 
-// JSONPatchBetween returns the RFC 6902 operations that turn current into desired, as a patch
-// document. The controller uses it to report which parts of an object still differ after a
-// CanUpdateMachine call. The patch is built with gomodules.xyz/jsonpatch/v2 CreatePatch, the
-// way Cluster API's in-place update extension builds its response patches.
+// JSONPatchBetween returns the RFC 6902 operations that turn current into desired, as a patch document.
+// The controller uses it to report which parts of an object still differ after a CanUpdateMachine call.
 func JSONPatchBetween(current, desired any) ([]byte, error) {
 	currentJSON, err := json.Marshal(current)
 	if err != nil {
@@ -130,15 +128,13 @@ func documents(data []byte) ([]map[string]any, error) {
 	return docs, nil
 }
 
-// configDiff computes the operations that turn one machine configuration into another. Talos
-// machine configurations are multi-document: the v1alpha1 document carries the machine and
-// cluster settings, and the documents after it each have a kind (config.Document Kind(),
-// github.com/siderolabs/talos/pkg/machinery/config/config) and, when they are named documents
-// (config.NamedDocument Name()), a name. Documents are paired by that identity rather than by
-// position, so a reordered configuration is no change and a document present on one side only
-// is an add or a remove operation. Only the v1alpha1 document addresses the paths Talos keys by
-// machine and cluster; the operations of the other documents are reported under their kind and
-// name, which the reboot guard does not match.
+// configDiff computes the operations that turn one machine configuration into another. Talos machine
+// configurations are multi-document: the v1alpha1 document carries the machine and cluster settings, the
+// documents after it each have a kind and, when they are named, a name. Documents are paired by that identity
+// rather than by position, so a reordered configuration is no change and a document present on one side only
+// is an add or a remove. Only the v1alpha1 document addresses the paths Talos keys by machine and cluster;
+// the operations of the other documents are reported under their kind and name, which the reboot guard does
+// not match.
 func configDiff(current, desired []byte) ([]jsonPatchOp, error) {
 	currentDocs, err := documents(current)
 	if err != nil {

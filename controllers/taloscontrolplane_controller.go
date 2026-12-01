@@ -35,7 +35,6 @@ import (
 	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/klog/v2"
 	"k8s.io/utils/pointer"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -84,7 +83,7 @@ type TalosControlPlaneReconciler struct {
 	RuntimeClient RuntimeClient
 
 	// controller is the TalosControlPlane controller, needed to defer a reconcile until the cache
-	// observed an object the controller wrote, as KubeadmControlPlane does for in-place updates.
+	// observed an object the controller wrote.
 	controller capicontrollerutil.Controller
 
 	// recorder writes the events of the in-place update path, e.g. SuccessfulStartInPlaceUpdate.
@@ -100,9 +99,8 @@ type TalosControlPlaneReconciler struct {
 	// managed fields are handed over when a Machine is adopted for server-side apply.
 	classicManager string
 
-	// Only used for testing, as KubeadmControlPlane does with its in-place update seams. They are nil
-	// otherwise, so the production path always runs canUpdateMachine, tryInPlaceUpdate and
-	// triggerInPlaceUpdate.
+	// Only used for testing. They are nil otherwise, so the production path always runs canUpdateMachine,
+	// tryInPlaceUpdate and triggerInPlaceUpdate.
 	overrideTryInPlaceUpdate     func(ctx context.Context, controlPlane *ControlPlane, machineToInPlaceUpdate *clusterv1.Machine, machineUpToDateResult UpToDateResult) (bool, error)
 	overrideCanUpdateMachine     func(ctx context.Context, machine *clusterv1.Machine) (bool, error)
 	overrideTriggerInPlaceUpdate func(ctx context.Context, machine *clusterv1.Machine, machineUpToDateResult UpToDateResult) error
@@ -113,9 +111,8 @@ func (r *TalosControlPlaneReconciler) SetupWithManager(mgr ctrl.Manager, options
 	r.classicManager = classicManagerName(mgr.GetConfig().UserAgent)
 	r.recorder = mgr.GetEventRecorderFor("taloscontrolplane-controller")
 
-	// Cluster API's controller builder returns the controller handle, which the in-place update path
-	// needs to defer a reconcile until its writes are in the cache (KubeadmControlPlane does the same,
-	// SetupWithManager of reconcilers/kubeadmcontrolplane/kubeadmcontrolplane.go).
+	// Cluster API's controller builder returns the controller handle, which the in-place update path uses
+	// to defer a reconcile until its writes are in the cache.
 	c, err := capicontrollerutil.NewControllerManagedBy(mgr, r.Log).
 		For(&controlplanev1.TalosControlPlane{}).
 		Owns(&clusterv1.Machine{}).
@@ -1505,16 +1502,16 @@ func (r *TalosControlPlaneReconciler) reconcileMachines(ctx context.Context, clu
 		}
 	}
 
-	// Complete the trigger of an in-place update that was interrupted between writing the
+	// Complete the trigger of an in-place update interrupted between writing the
 	// UpdateInProgressAnnotation and marking the UpdateMachine hook pending, before anything else is
-	// rolled out. This is the same reentrancy step KubeadmControlPlane performs.
+	// rolled out.
 	if machines := controlPlane.MachinesToCompleteTriggerInPlaceUpdate(); len(machines) > 0 {
 		logger.Info("completing the trigger of an in-place update", "machines", machines.Names())
 
 		for _, machine := range machines {
 			machineUpToDateResult, err := controlPlane.inPlaceUpdateResult(machine)
 			if err != nil {
-				return ctrl.Result{}, errors.Wrapf(err, "failed to compute the in-place update for Machine %s", klog.KObj(machine))
+				return ctrl.Result{}, errors.Wrapf(err, "failed to compute the in-place update for Machine %s/%s", machine.Namespace, machine.Name)
 			}
 
 			if err := r.triggerInPlaceUpdate(ctx, controlPlane, machine, machineUpToDateResult); err != nil {
@@ -1525,14 +1522,11 @@ func (r *TalosControlPlaneReconciler) reconcileMachines(ctx context.Context, clu
 		return ctrl.Result{}, nil
 	}
 
-	// Wait for the in-place update of a Machine to finish before rolling out the next one, like
-	// KubeadmControlPlane does. Without this wait a changed TalosControlPlane triggers
-	// triggerInPlaceUpdate for every
-	// Machine that is not up to date, one per reconcile, so the whole control plane is updated in place
-	// at the same time instead of one Machine after the other.
+	// Wait for the in-place update of a Machine to finish before rolling out the next one: without the
+	// wait every Machine that is not up to date is triggered in the same reconcile.
 	if machines := controlPlane.MachinesToCompleteInPlaceUpdate(); len(machines) > 0 {
 		for _, machine := range machines {
-			logger.Info("waiting for the in-place update of Machine to complete", "Machine", klog.KObj(machine))
+			logger.Info("waiting for the in-place update of machine to complete", "machine", machine.Name)
 		}
 
 		return ctrl.Result{}, nil

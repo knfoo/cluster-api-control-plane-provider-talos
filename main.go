@@ -85,8 +85,7 @@ func InitFlags(fs *pflag.FlagSet) {
 			"the certificate in --webhook-cert-dir.")
 	fs.StringVar(&healthAddr, "health-addr", ":9440",
 		"The address the health endpoint binds to.")
-	// The manager reads the Cluster API feature gates (InPlaceUpdates among them) from --feature-gates,
-	// as KubeadmControlPlane does.
+	// The manager reads the Cluster API feature gates (InPlaceUpdates among them) from --feature-gates.
 	feature.MutableGates.AddFlag(fs)
 	flags.AddManagerOptions(fs, &managerOptions)
 }
@@ -183,10 +182,8 @@ func main() {
 		setupLog.Error(err, "unable to create cluster cache")
 		os.Exit(1)
 	}
-	// The Runtime SDK client behind the in-place update decision. KubeadmControlPlane wires its runtime
-	// client into the reconciler the same way; Cluster API's own client lives in internal/ packages a
-	// provider cannot import, so controllers.NewRuntimeClient mirrors its extension lookup. It is only
-	// consulted while the InPlaceUpdates feature gate is enabled, which stays off by default.
+	// The Runtime SDK client behind the in-place update decision is consulted only while the
+	// InPlaceUpdates feature gate is enabled, which stays off by default.
 	runtimeClient := controllers.NewRuntimeClient(mgr.GetClient())
 	if err = (&controllers.TalosControlPlaneReconciler{
 		Client:        mgr.GetClient(),

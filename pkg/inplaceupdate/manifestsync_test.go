@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 package inplaceupdate
 
@@ -16,10 +16,9 @@ import (
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
 )
 
-// recordingSyncer stands in for the ManifestSyncer of pkg/inplaceupdate/manifestsync.go:
-// it records every sync call instead of talking to a workload cluster. proxyImage is the
-// kube-proxy image of the cluster it models, which SyncManifests updates with the image of
-// the manifest it applied; an empty image is a cluster that was never synced.
+// recordingSyncer stands in for the ManifestSyncer of pkg/inplaceupdate. proxyImage is the kube-proxy image
+// of the cluster it models, which SyncManifests updates with the image of the manifest it applied; an empty
+// image is a cluster that was never synced.
 type recordingSyncer struct {
 	calls        int
 	kubeconfig   []byte
@@ -220,10 +219,9 @@ func TestUpdateMachineSyncsBootstrapManifestsOnceControlPlaneIsAtTarget(t *testi
 	g.Expect(syncer.calls).To(Equal(1))
 }
 
-// TestUpdateMachineKeepsTheUpdateInProgressWhileManifestsReconcile covers a sync whose
-// objects are applied but not reconciled in the workload cluster yet. The hook reports the
-// update as in progress instead of completing it with a kube-proxy that is still the old
-// one, and the next call syncs again: the apply is idempotent, so the retry only waits.
+// TestUpdateMachineKeepsTheUpdateInProgressWhileManifestsReconcile covers a sync whose objects are applied but
+// not reconciled in the workload cluster yet. The hook reports the update as in progress and the next call
+// syncs again: the apply is idempotent, so the retry only waits.
 func TestUpdateMachineKeepsTheUpdateInProgressWhileManifestsReconcile(t *testing.T) {
 	g := NewWithT(t)
 
@@ -364,8 +362,8 @@ func TestUpdateMachineSyncsBootstrapManifestsAfterARestart(t *testing.T) {
 	g.Expect(syncer.calls).To(Equal(1))
 }
 
-// TestUpdateMachineReportsManifestSyncFailure makes a failing sync visible to Cluster
-// API instead of completing the update with a stale kube-proxy.
+// TestUpdateMachineReportsManifestSyncFailure makes a failing sync visible to Cluster API: the update is not
+// completed with a stale kube-proxy.
 func TestUpdateMachineReportsManifestSyncFailure(t *testing.T) {
 	g := NewWithT(t)
 
@@ -459,9 +457,8 @@ func TestUpdateMachineCompletesWhileTheRestOfTheControlPlaneIsStillAtTheOldVersi
 	g.Expect(syncer.calls).To(BeZero())
 }
 
-// TestSupportsSSAManifestSync mirrors the version gate of talosctl upgrade-k8s: Talos
-// v1.13 and newer sync manifests with a server-side-apply inventory, Talos v1.12 uses the
-// legacy sync.
+// TestSupportsSSAManifestSync checks the version gate: Talos v1.13 and newer sync manifests with a
+// server-side-apply inventory, Talos v1.12 uses the legacy sync.
 func TestSupportsSSAManifestSync(t *testing.T) {
 	g := NewWithT(t)
 
@@ -487,10 +484,9 @@ func (a *unreachablePeerApplier) NodeStatus(ctx context.Context, endpoint string
 	return a.fakeApplier.NodeStatus(ctx, endpoint)
 }
 
-// TestUpdateMachineKeepsTheUpdateInProgressWhenAPeerCannotBeRead checks that a peer whose
-// node status cannot be read does not skip the bootstrap manifest sync: the Machine stays
-// in progress and Cluster API calls the hook again, instead of completing an upgrade whose
-// kube-proxy was never synced. Once the peer answers, the sync runs.
+// TestUpdateMachineKeepsTheUpdateInProgressWhenAPeerCannotBeRead checks that a peer whose node status cannot
+// be read does not skip the bootstrap manifest sync: the Machine stays in progress while the kube-proxy is not
+// synced. Once the peer answers, the sync runs.
 func TestUpdateMachineKeepsTheUpdateInProgressWhenAPeerCannotBeRead(t *testing.T) {
 	g := NewWithT(t)
 

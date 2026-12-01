@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 // Talking to the Talos API of one machine. An applier is built per hook request from the
 // talosconfig of the machine's cluster, so no applier outlives a request.
@@ -25,11 +25,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// NodeStatus reports the Kubernetes components a node runs, read from the COSI resources
-// of the node. An empty image means the node does not report that component, which is not
-// an error: a node that reports no Kubernetes component at all is not upgraded through the
-// staged Kubernetes path. Etcd is the etcd the node's kube-apiserver configuration points
-// at, which a control-plane node always reports and a worker Machine never has.
+// NodeStatus reports the Kubernetes components a node runs, read from its COSI resources. An empty
+// image means the node does not report that component. Etcd is the etcd the node's kube-apiserver
+// configuration points at.
 type NodeStatus struct {
 	APIServer         string
 	ControllerManager string
@@ -44,18 +42,15 @@ func (s NodeStatus) hasKubernetes() bool {
 	return s.APIServer != "" || s.ControllerManager != "" || s.Scheduler != "" || s.Proxy != "" || s.Kubelet != ""
 }
 
-// hasControlPlane reports whether the node runs control-plane components. A node with
-// only a kubelet (a worker Machine) has no control-plane component configuration
-// resources and no etcd, so the staged Kubernetes path can never report it complete.
+// hasControlPlane reports whether the node runs control-plane components. A worker Machine has
+// neither control-plane component configurations nor etcd.
 func (s NodeStatus) hasControlPlane() bool {
 	return s.APIServer != "" || s.ControllerManager != "" || s.Scheduler != "" || len(s.Etcd) > 0
 }
 
-// applyConfigurationRequest builds the Talos API request for a machine
-// configuration. A machine configuration is changed in place only when Talos accepts
-// it with mode ApplyConfigurationRequest_NO_REBOOT after a DryRun, so every request the
-// hooks send is a NO_REBOOT request and the
-// DryRun flag distinguishes the check from the real apply.
+// applyConfigurationRequest builds the Talos API request for a machine configuration. A configuration
+// is applied in place only when Talos accepts it with mode ApplyConfigurationRequest_NO_REBOOT, so
+// every request is a NO_REBOOT request and the DryRun flag distinguishes the check from the apply.
 func applyConfigurationRequest(data []byte, dryRun bool) *machineapi.ApplyConfigurationRequest {
 	return &machineapi.ApplyConfigurationRequest{
 		Data:   data,
@@ -77,26 +72,19 @@ type ApplyStatus struct {
 
 // Applier talks to the Talos API of a single machine.
 type Applier interface {
-	// DryRun asks the node, without applying anything, whether it accepts the
-	// configuration with mode NO_REBOOT.
+	// DryRun asks the node whether it accepts the configuration with mode NO_REBOOT.
 	DryRun(ctx context.Context, endpoint string, config []byte) (ApplyStatus, error)
 	// Apply sends the configuration to the node with mode NO_REBOOT.
 	Apply(ctx context.Context, endpoint string, config []byte) error
-	// NodeStatus reports the Kubernetes components the node runs, so the hooks can
-	// tell whether a machine has to be upgraded component by component and how far the
-	// upgrade has come.
+	// NodeStatus reports the Kubernetes components the node runs.
 	NodeStatus(ctx context.Context, endpoint string) (NodeStatus, error)
-	// BootstrapManifests returns the bootstrap manifests (kube-proxy, CoreDNS) the node
-	// has for its Kubernetes cluster, as Talos stores them in its COSI state. Syncing them
-	// to the workload cluster is the last step of the Kubernetes version update, the one
-	// talosctl upgrade-k8s performs with PerformManifestsSync.
+	// BootstrapManifests returns the bootstrap manifests (kube-proxy, CoreDNS) the node has for
+	// its Kubernetes cluster, as Talos stores them in its COSI state.
 	BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error)
 }
 
-// TalosApplier talks to real Talos nodes. The node itself reports whether it already runs
-// the configuration, so the applier keeps no state between hook requests: a repeated
-// UpdateMachine call for the same desired configuration is reported as finished by the
-// DryRun of the node.
+// TalosApplier talks to real Talos nodes. The node reports whether it already runs the
+// configuration, so the applier keeps no state between hook requests.
 type TalosApplier struct {
 	config *talosconfig.Config
 }
@@ -125,12 +113,9 @@ func (a *TalosApplier) Apply(ctx context.Context, endpoint string, config []byte
 	return nil
 }
 
-// NodeStatus reads the images of the control-plane components from the COSI state of the
-// node. The final- resources are the configurations Talos renders for the running pods, so
-// they are preferred and the plain resources are the fallback, mirroring the watch of the
-// control-plane component configurations in talosctl upgrade-k8s
-// (watchControlPlaneConfigResource).
-// A component the node does not report stays empty.
+// NodeStatus reads the images of the control-plane components from the COSI state of the node. The
+// final- resources are the configurations Talos renders for the running pods, so they are preferred
+// and the plain resources are the fallback. A component the node does not report stays empty.
 func (a *TalosApplier) NodeStatus(ctx context.Context, endpoint string) (NodeStatus, error) {
 	if endpoint == "" {
 		return NodeStatus{}, errors.New("no Talos endpoint for the machine")
@@ -150,10 +135,8 @@ func (a *TalosApplier) NodeStatus(ctx context.Context, endpoint string) (NodeSta
 	return nodeStatusOf(ctx, client.COSI, endpoint)
 }
 
-// BootstrapManifests reads the bootstrap manifests Talos keeps for the Kubernetes cluster,
-// the kube-proxy DaemonSet and the CoreDNS deployment, with the images the staged machine
-// configuration has given them. This is the manifest list talosctl upgrade-k8s feeds into
-// PerformManifestsSync, read from the node's COSI state with manifests.GetBootstrapManifests.
+// BootstrapManifests reads the bootstrap manifests Talos keeps for the Kubernetes cluster: the
+// kube-proxy DaemonSet and the CoreDNS deployment.
 func (a *TalosApplier) BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error) {
 	if endpoint == "" {
 		return nil, errors.New("no Talos endpoint for the machine")
@@ -170,15 +153,12 @@ func (a *TalosApplier) BootstrapManifests(ctx context.Context, endpoint string) 
 
 	defer client.Close()
 
-	// GetBootstrapManifests is an alias of unstructured objects, so the return type is the
-	// slice the ManifestSyncer takes.
+	// GetBootstrapManifests returns unstructured objects, the type the ManifestSyncer takes.
 	return manifests.GetBootstrapManifests(talosclient.WithNode(ctx, endpoint), client.COSI, nil)
 }
 
-// nodeStatusOf reads one node's Kubernetes components from its COSI state. The reads are
-// addressed to that single node with client.WithNode: client.WithNodes is deprecated
-// ("Use WithNode and client-side multiplexing instead") and aggregates the answers of all
-// nodes into one response, which is not a read of one node's resources.
+// nodeStatusOf reads one node's Kubernetes components from its COSI state. The reads are addressed
+// to that single node with client.WithNode, which multiplexes client-side.
 func nodeStatusOf(ctx context.Context, reader state.CoreStateReader, endpoint string) (NodeStatus, error) {
 	nodeCtx := talosclient.WithNode(ctx, endpoint)
 	status := NodeStatus{}
@@ -232,13 +212,10 @@ func nodeStatusOf(ctx context.Context, reader state.CoreStateReader, endpoint st
 	return status, nil
 }
 
-// componentConfig reads the COSI resource holding the configuration of one control-plane
-// component of a node: the final- resource Talos renders for the running pod, falling back
-// to the plain resource. No resource at all is not an error, it is a node that does not run
-// that component. Every other read error is returned: a failed read must never be read as
-// "this node runs no control plane", because that answers CanUpdateMachine with "the
-// machine runs no control-plane components" and UpdateMachine with a plain configuration
-// apply, so the staged Kubernetes update never starts.
+// componentConfig reads the COSI resource holding the configuration of one control-plane component
+// of a node, falling back from the final- resource to the plain one. No resource at all means the
+// node does not run that component; every other read error is returned, because reading a failed
+// read as "no control plane" would skip the staged Kubernetes update.
 func componentConfig[T meta.ResourceWithRD](ctx context.Context, reader state.CoreStateReader, finalID, plainID resource.ID) (T, error) {
 	config, err := safe.StateGetByID[T](ctx, reader, finalID)
 	if err == nil {
@@ -257,14 +234,9 @@ func componentConfig[T meta.ResourceWithRD](ctx context.Context, reader state.Co
 	return config, err
 }
 
-// applyStatusFromError classifies a failed ApplyConfiguration call. Talos before v1.14 answers a
-// request with mode ApplyConfigurationRequest_NO_REBOOT for a change it cannot apply without
-// booting the node with gRPC status InvalidArgument and the message "this config change can't be
-// applied in immediate mode", not with a mode. That is the node refusing to apply the change
-// without a reboot, the same answer a newer node reports through the mode of its response, so it
-// is a reboot requirement and not a failure of the call. Only Talos' own refusal is read this way:
-// a node that cannot be reached or a configuration Talos rejects for another reason stays an error,
-// which the hooks report and Cluster API retries.
+// applyStatusFromError classifies a failed ApplyConfiguration call. A node that cannot apply a
+// change without booting answers with gRPC status InvalidArgument and a message about immediate
+// node that cannot be reached, or a configuration Talos rejects for another reason, stays an error.
 func applyStatusFromError(err error) (ApplyStatus, bool) {
 	message := err.Error()
 

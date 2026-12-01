@@ -1,17 +1,13 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 // Kubernetes version updates of one control-plane machine.
 //
-// The component order and the patches are the ones talosctl upgrade-k8s uses (Talos
-// v1.14.5): the kube-apiserver, kube-controller-manager and kube-scheduler static pods in
-// that order, kube-proxy next, and the kubelet last. upgradeStaticPodOnNode applies one
-// component at a time and waits for that pod to run the new version before patching the
-// next one; here one machine configuration per hook call takes the node one component
-// further. Syncing the bootstrap manifests afterwards, the PerformManifestsSync step of
-// talosctl upgrade-k8s, is performed by pkg/inplaceupdate/manifestsync.go once the whole
-// control plane is at the target version.
+// The control plane is upgraded component by component, in the order talosctl upgrade-k8s uses:
+// kube-apiserver, kube-controller-manager, kube-scheduler, kube-proxy, kubelet. Each hook call
+// patches the machine configuration one component further, and the bootstrap manifests are synced
+// once the whole control plane is at the target version.
 package inplaceupdate
 
 import (
@@ -30,11 +26,9 @@ import (
 type kubernetesComponent struct {
 	// name is the component as talosctl upgrade-k8s names it.
 	name string
-	// defaultImage is the registry Talos enforces for the component, used when the node
-	// does not report an image for it yet.
+	// defaultImage is the registry Talos enforces for the component.
 	defaultImage string
-	// optional is true for a component a machine may not run at all, so an empty image
-	// does not hold the update back.
+	// optional is true for a component a machine may not run at all.
 	optional bool
 	// contract guesses which machine configuration format the component lives in.
 	contract func(container config.Container) *config.VersionContract
@@ -84,11 +78,9 @@ var kubernetesComponents = []kubernetesComponent{
 	},
 }
 
-// upgradeComponents returns the Kubernetes components a node has to run at the target
-// Kubernetes version. A node with control-plane components is upgraded in the order of
-// kubernetesComponents; a node without them - a worker Machine of a MachineDeployment -
-// only runs the kubelet, and talosctl upgrade-k8s upgrades exactly that component on such
-// a node (upgradeKubeletOnNode).
+// upgradeComponents returns the Kubernetes components a node has to run at the target Kubernetes version.
+// A node with control-plane components is upgraded in the order of kubernetesComponents; a worker Machine
+// only runs the kubelet.
 func upgradeComponents(status NodeStatus) []kubernetesComponent {
 	if status.hasControlPlane() {
 		return kubernetesComponents
@@ -171,13 +163,10 @@ func componentAtTarget(image, target string) bool {
 	return base == targetVersion.String()
 }
 
-// stagedKubernetesConfig patches the machine configuration for one step of the Kubernetes
-// version upgrade: the components of upgradeComponents(status) up to and including the first
-// one the node does not yet run at the target version. Components the node already upgraded
-// are patched to the same image again, which is what makes the configuration stable across
-// the hook calls of one update. For a worker Machine the list is the kubelet alone, the
-// patch talosctl upgrade-k8s applies to a node without control-plane components
-// (upgradeKubeletOnNode).
+// stagedKubernetesConfig patches the machine configuration for one step of the Kubernetes version upgrade:
+// the components of upgradeComponents(status) up to and including the first one the node does not yet run at
+// the target version. Components the node already upgraded are patched to the same image again, which keeps
+// the configuration stable across the hook calls of one update. A worker Machine gets the kubelet alone.
 func stagedKubernetesConfig(data []byte, status NodeStatus, target string) ([]byte, error) {
 	container, err := configpatcher.WithBytes(data).Config()
 	if err != nil {
@@ -216,7 +205,6 @@ func stagedKubernetesConfig(data []byte, status NodeStatus, target string) ([]by
 
 // componentImage builds the image reference of a component for the target Kubernetes
 // version, keeping the registry of the image the node runs and the kubelet image suffix
-// (-fat, -slim), as talosctl upgrade-k8s does when it pre-pulls and patches the kubelet
 // image (extractKubeletVersionSuffix).
 func componentImage(current, fallback, target string) string {
 	registry := fallback

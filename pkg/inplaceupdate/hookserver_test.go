@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 package inplaceupdate
 
@@ -26,12 +26,10 @@ import (
 // default of the --runtime-extension-port flag in main.go.
 const hookPortNumber = 9444
 
-// TestManagerServesTheInPlaceUpdateHooks registers the three in-place update hooks with
-// Cluster API's Runtime SDK server exactly the way main.go does, so a handler whose
-// signature or name the server rejects fails here instead of at cluster creation time.
-// The server answers the Discovery hook itself from the handlers registered with it
-// (sigs.k8s.io/cluster-api/exp/runtime/server Server.Start), so the hooks of the manager
-// are discoverable without an extension binary.
+// TestManagerServesTheInPlaceUpdateHooks registers the three in-place update hooks with Cluster API's Runtime
+// SDK server the way the extension does, so a handler whose signature or name the server rejects fails here.
+// The server answers the Discovery hook itself from the handlers registered with it, so the hooks of the
+// manager are discoverable without an extension binary.
 func TestManagerServesTheInPlaceUpdateHooks(t *testing.T) {
 	g := NewWithT(t)
 

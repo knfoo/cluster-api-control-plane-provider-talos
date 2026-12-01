@@ -18,7 +18,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/klog/v2"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
 	"sigs.k8s.io/cluster-api/feature"
@@ -26,11 +25,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// canUpdateMachine decides whether a Machine can be updated in place instead of being rolled out,
-// following KubeadmControlPlane's canUpdateMachine: after the feature gate and the single-extension
-// rules, the registered CanUpdateMachine extension is called with the current and the desired objects
-// of the Machine, and the answer is true only when the patches the extension returns make the current
-// objects equal the desired ones.
+// canUpdateMachine decides whether a Machine can be updated in place rather than rolled out: after
+// the feature gate and the single-extension rules, the registered CanUpdateMachine extension is called
+// with the current and the desired objects of the Machine, and the answer is true only when the patches
+// it returns make those objects equal.
 //
 // Nothing calls this while the InPlaceUpdates feature gate is off, which is the default.
 func (r *TalosControlPlaneReconciler) canUpdateMachine(ctx context.Context, machine *clusterv1.Machine, machineUpToDateResult UpToDateResult) (bool, error) {
@@ -38,7 +36,7 @@ func (r *TalosControlPlaneReconciler) canUpdateMachine(ctx context.Context, mach
 		return r.overrideCanUpdateMachine(ctx, machine)
 	}
 
-	log := ctrl.LoggerFrom(ctx).WithValues("Machine", klog.KObj(machine))
+	log := ctrl.LoggerFrom(ctx).WithValues("machine", machine.Name)
 
 	if !feature.Gates.Enabled(feature.InPlaceUpdates) {
 		return false, nil
@@ -49,8 +47,7 @@ func (r *TalosControlPlaneReconciler) canUpdateMachine(ctx context.Context, mach
 	}
 
 	// The update cannot run when it could not compute all the objects it would write, e.g. because
-	// the InfraMachine or the TalosConfig was deleted. The guard runs before the extension lookup,
-	// like KubeadmControlPlane's.
+	// the InfraMachine or the TalosConfig was deleted. The guard runs before the extension lookup.
 	if machineUpToDateResult.DesiredMachine == nil ||
 		machineUpToDateResult.CurrentInfraMachine == nil ||
 		machineUpToDateResult.DesiredInfraMachine == nil ||
@@ -77,7 +74,7 @@ func (r *TalosControlPlaneReconciler) canUpdateMachine(ctx context.Context, mach
 	}
 	// The dry-run of the InfraMachine can itself rule out an in-place update.
 	if reason != "" {
-		log.Info(fmt.Sprintf("Machine %s cannot be updated in-place", klog.KObj(machine)), "reason", reason)
+		log.Info("machine cannot be updated in place", "machine", machine.Name, "reason", reason)
 
 		return false, nil
 	}
@@ -97,7 +94,7 @@ func (r *TalosControlPlaneReconciler) canUpdateMachine(ctx context.Context, mach
 		return false, errors.Wrapf(err, "failed to compare current and desired objects after calling extension %s", handler)
 	}
 	if !canUpdate {
-		log.Info(fmt.Sprintf("Machine %s cannot be updated in-place by extensions", klog.KObj(machine)), "reason", strings.Join(reasons, ","))
+		log.Info("machine cannot be updated in place by extensions", "machine", machine.Name, "reason", strings.Join(reasons, ","))
 
 		return false, nil
 	}
@@ -106,18 +103,12 @@ func (r *TalosControlPlaneReconciler) canUpdateMachine(ctx context.Context, mach
 }
 
 // createCanUpdateMachineRequest builds the CanUpdateMachine request from the current and desired
-// objects of the Machine, cleaning them up the way KubeadmControlPlane's createRequest does: only the
-// GVK, name, namespace, labels, annotations and spec are sent, and the current objects take the labels
-// and annotations of the desired ones because the Machine controller syncs them and they are not part
-// of the in-place update.
+// objects of the Machine: only the GVK, name, namespace, labels, annotations and spec are sent, and the
+// current objects take the labels and annotations of the desired ones.
 //
-// KubeadmControlPlane additionally runs a server-side apply dry-run on the Machine and the InfraMachine
-// to pick up defaulting. The TalosConfig has no defaulting webhook (no +kubebuilder:default in the
-// bootstrap provider's v1alpha3 API types), so this provider compares the TalosConfig as computed. The
-// InfraMachine is compared with the dry-run, like KubeadmControlPlane does: the infrastructure provider
-// writes fields - e.g. providerID - on the InfraMachine that the object computed from the InfraMachine
-// template does not have, and without the dry-run they read as a change the in-place update would have
-// to make.
+// The InfraMachine is compared after a server-side apply dry-run, because the infrastructure provider
+// writes fields the object computed from the template does not have. The TalosConfig has no defaulting
+// webhook and is compared as computed.
 func createCanUpdateMachineRequest(ctx context.Context, c client.Client, machine *clusterv1.Machine, machineUpToDateResult UpToDateResult) (string, *runtimehooksv1.CanUpdateMachineRequest, error) {
 	currentTalosConfig := cleanupTalosConfig(machineUpToDateResult.CurrentTalosConfig)
 	desiredTalosConfig := cleanupTalosConfig(machineUpToDateResult.DesiredTalosConfig)
@@ -183,11 +174,8 @@ func createCanUpdateMachineRequest(ctx context.Context, c client.Client, machine
 }
 
 // dryRunApply runs a dry-run server-side apply of obj with the field manager of the TalosControlPlane
-// controller, which writes the object the API server would store back into obj. Managed fields are
-// dropped first because the API server rejects a request that carries them. The apply forces
-// ownership, like the dry-runs of KubeadmControlPlane's patch helper: without it the InfraMachine
-// fields another controller owns, such as the infrastructure provider's spec.dataTemplate, make the
-// dry-run fail with a conflict and the Machine is neither updated in place nor rolled out.
+// controller, writing the object the API server would store back into obj. Managed fields are dropped
+// first, and the apply forces ownership, so fields another controller owns do not make it fail.
 func dryRunApply(ctx context.Context, c client.Client, obj *unstructured.Unstructured) error {
 	if c == nil {
 		return nil
@@ -198,7 +186,7 @@ func dryRunApply(ctx context.Context, c client.Client, obj *unstructured.Unstruc
 	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj), client.DryRunAll, client.FieldOwner(tcpManagerName), client.ForceOwnership)
 }
 
-// cleanupMachine mirrors KubeadmControlPlane's cleanupMachine.
+// cleanupMachine keeps the GVK, metadata and spec of the Machine for the request.
 func cleanupMachine(machine *clusterv1.Machine) *clusterv1.Machine {
 	return &clusterv1.Machine{
 		// Set GVK because the object is later marshalled with json.Marshal.
@@ -216,8 +204,7 @@ func cleanupMachine(machine *clusterv1.Machine) *clusterv1.Machine {
 	}
 }
 
-// cleanupTalosConfig mirrors KubeadmControlPlane's cleanupKubeadmConfig for the
-// TalosConfig of the bootstrap provider: the status is dropped and only the spec is sent.
+// cleanupTalosConfig sends only the metadata and the spec of a TalosConfig.
 func cleanupTalosConfig(talosConfig *cabptv1.TalosConfig) map[string]any {
 	return map[string]any{
 		"apiVersion": cabptv1.GroupVersion.String(),
@@ -232,7 +219,7 @@ func cleanupTalosConfig(talosConfig *cabptv1.TalosConfig) map[string]any {
 	}
 }
 
-// cleanupUnstructured mirrors KubeadmControlPlane's cleanupUnstructured.
+// cleanupUnstructured keeps the GVK, metadata and spec of an object for the request.
 func cleanupUnstructured(u *unstructured.Unstructured) *unstructured.Unstructured {
 	cleanedUpU := &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -249,8 +236,7 @@ func cleanupUnstructured(u *unstructured.Unstructured) *unstructured.Unstructure
 	return cleanedUpU
 }
 
-// convertToRawExtension marshals an object into a RawExtension, the fork's copy of
-// ConvertToRawExtension of sigs.k8s.io/cluster-api/internal/util/patch.
+// convertToRawExtension marshals an object for the CanUpdateMachine request.
 func convertToRawExtension(obj any) (runtime.RawExtension, error) {
 	data, err := json.Marshal(obj)
 	if err != nil {
@@ -260,9 +246,8 @@ func convertToRawExtension(obj any) (runtime.RawExtension, error) {
 	return runtime.RawExtension{Raw: data}, nil
 }
 
-// applyPatchesToRequest applies the patches of the CanUpdateMachine response to the current objects
-// of the request, mirroring KubeadmControlPlane's applyPatchesToRequest. Only the spec of an object
-// may be patched, as the hook contract requires.
+// applyPatchesToRequest applies the patches of the CanUpdateMachine response to the current objects of
+// the request. Only the spec of an object may be patched, as the hook contract requires.
 func applyPatchesToRequest(req *runtimehooksv1.CanUpdateMachineRequest, resp *runtimehooksv1.CanUpdateMachineResponse) error {
 	if resp.MachinePatch.IsDefined() {
 		if err := applySpecPatch(&req.Current.Machine, resp.MachinePatch); err != nil {
@@ -309,9 +294,8 @@ func applySpecPatch(obj any, patch runtimehooksv1.Patch) error {
 	return json.Unmarshal(patched, obj)
 }
 
-// patchJSON applies an RFC 6902 or RFC 7386 patch to a JSON document, rejecting the operations that
-// write outside the spec of the object, the restriction KubeadmControlPlane enforces with the allowed
-// paths of its patch helper.
+// patchJSON applies an RFC 6902 or RFC 7386 patch, rejecting operations that write outside the spec of
+// the object.
 func patchJSON(document []byte, patch runtimehooksv1.Patch) ([]byte, error) {
 	switch patch.PatchType {
 	case runtimehooksv1.JSONPatchType:
@@ -350,8 +334,7 @@ func patchJSON(document []byte, patch runtimehooksv1.Patch) ([]byte, error) {
 	}
 }
 
-// matchesMachine reports whether the patched current objects of the request equal the desired ones,
-// following KubeadmControlPlane's matchesMachine.
+// matchesMachine reports whether the patched current objects of the request equal the desired ones.
 func matchesMachine(req *runtimehooksv1.CanUpdateMachineRequest) (bool, []string, error) {
 	var reasons []string
 
@@ -384,25 +367,17 @@ func matchesMachine(req *runtimehooksv1.CanUpdateMachineRequest) (bool, []string
 	return len(reasons) == 0, reasons, nil
 }
 
-// cleanupMachineSpecForDiff mirrors Cluster API's CleanupMachineSpecForDiff, a helper of its
-// internal in-place update utility that a provider cannot import: fields that are never the reason
-// for an in-place update are zeroed before the Machine spec is compared.
+// cleanupMachineSpecForDiff zeroes the fields of a Machine spec that are never the reason for an
+// in-place update.
 func cleanupMachineSpecForDiff(spec *clusterv1.MachineSpec) *clusterv1.MachineSpec {
 	spec = spec.DeepCopy()
 
-	// Should never change.
 	spec.ClusterName = ""
-
-	// Machine: should never change.
-	// MachineSet: not responsibility of the in-place update extension.
 	spec.Bootstrap = clusterv1.Bootstrap{}
 	spec.InfrastructureRef = clusterv1.ContractVersionedObjectReference{}
-
-	// Machine: should never change.
-	// MachineSet: should not be set.
 	spec.ProviderID = ""
 
-	// Fields that are mutated in-place without a rollout.
+	// Mutated in place without a rollout.
 	spec.MinReadySeconds = nil
 	spec.ReadinessGates = nil
 	spec.Deletion.NodeDrainTimeoutSeconds = nil

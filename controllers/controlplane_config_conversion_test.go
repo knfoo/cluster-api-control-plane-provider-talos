@@ -16,10 +16,9 @@ import (
 	cpv1beta1 "github.com/siderolabs/cluster-api-control-plane-provider-talos/api/v1beta1"
 )
 
-// TestControlPlaneConfigTemplateFieldsRoundTrip converts a TalosControlPlane whose controlPlaneConfig
-// carries the template-rendering fields from the CABPT fork (metadataFrom, templateVariables,
-// dataSecretKey; owner patch cacppt-3a04b57-v1beta2-and-cabpt-template.patch:931 wires the dependency)
-// v1alpha3 -> v1beta1 -> v1alpha3 and checks the fields survive both directions.
+// TestControlPlaneConfigTemplateFieldsRoundTrip converts a TalosControlPlane whose controlPlaneConfig carries
+// the template-rendering fields (metadataFrom, templateVariables, dataSecretKey) v1alpha3 -> v1beta1 ->
+// v1alpha3 and checks the fields survive both directions.
 func TestControlPlaneConfigTemplateFieldsRoundTrip(t *testing.T) {
 	g := NewWithT(t)
 	cpv1alpha3.SetAPIVersionGetter(func(gk schema.GroupKind) (string, error) {

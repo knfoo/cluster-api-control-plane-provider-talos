@@ -1,27 +1,19 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-// CanUpdateMachineSet, the MachineDeployment hook that plans the in-place update of a
-// MachineSet, i.e. of the worker Machines of a MachineDeployment.
+// CanUpdateMachineSet, the hook that plans the in-place update of the worker Machines of a
+// MachineDeployment.
 //
-// The MachineDeployment controller calls CanUpdateMachineSet before rolling out a MachineSet,
-// applies the returned patches to the current objects of the request and then compares current
-// and desired. Only the spec of the objects is compared and the bootstrap config reference of
-// the MachineSet spec is cleaned up before the diff, so the hook patches the
-// TalosConfigTemplate's spec.template.spec and the Kubernetes version of the MachineSet
-// template. Everything else - an infrastructure machine template, a Talos version, a machine
-// configuration change Talos can only apply with a reboot - gets no patch, which leaves
-// current and desired different and makes Cluster API roll the MachineSet out.
+// Cluster API applies the returned patches to the current objects and compares current and desired
+// specs. Only a TalosConfigTemplate spec and the MachineSet Kubernetes version can be patched:
+// everything else, an infrastructure machine template, a Talos version or a change Talos applies only
+// after a reboot, gets no patch, so Cluster API rolls the MachineSet out.
 //
-// The request carries no Machine objects, so the machine configuration of the rollout is rendered
-// for the live Machines of the machine set, which are read from the management cluster through the
-// MachineSetNameLabel the MachineSet controller puts on every Machine it creates. Each Machine is
-// rendered with its own infrastructure reference and therefore its own metadata secret, the way
-// UpdateMachine renders a Machine, and every Machine of the set is DryRun with its own rendered
-// configuration: the change is handled in place only when every Machine of the set accepts it with
-// mode ApplyConfigurationRequest_NO_REBOOT. A MachineSet without Machines has no node to render or
-// DryRun against and is planned from its template.
+// The request carries no Machine objects, so the machine configuration is rendered for the live
+// Machines of the set, each with its own metadata secret, and every one of them must accept the
+// configuration with mode ApplyConfigurationRequest_NO_REBOOT. A MachineSet without Machines is
+// planned from its template.
 package inplaceupdate
 
 import (
@@ -33,11 +25,8 @@ import (
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
 )
 
-// CanUpdateMachineSet is the CanUpdateMachineSet hook. It shares the pipeline of the
-// CanUpdateMachine hook, planInPlaceUpdate: decode the machine configuration spec of the
-// current and the desired TalosConfigTemplate, render the machine configuration, diff it and
-// check the reboot guard; only the DryRun against a node of the machine set is specific to a
-// MachineSet rollout.
+// CanUpdateMachineSet shares planInPlaceUpdate with CanUpdateMachine; only the DryRun against a
+// node of the machine set is specific to a MachineSet rollout.
 func (h *Handler) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse) {
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
@@ -47,9 +36,8 @@ func (h *Handler) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	}
 }
 
-// canUpdateMachineSet plans the in-place update of a MachineSet. A refusal is Success with no
-// patch: current and desired stay different, so Cluster API rolls the MachineSet out. Only a
-// failure of the hook itself is returned as an error.
+// canUpdateMachineSet plans the in-place update of a MachineSet. A refusal is Success with no patch,
+// which makes Cluster API roll the MachineSet out; only a failure of the hook is returned as an error.
 func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse) error {
 	machineSet := req.Current.MachineSet.Name
 
@@ -66,8 +54,7 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		return refuse("the infrastructure machine template of the machine set changes")
 	}
 
-	// The hook never patches an infrastructure machine template, so every change of one is a
-	// rollout.
+	// The hook never patches an infrastructure machine template, so a change of one is a rollout.
 	if !equalJSON(infraSpec(req.Current.InfrastructureMachineTemplate), infraSpec(req.Desired.InfrastructureMachineTemplate)) {
 		return refuse("the infrastructure machine template spec changes")
 	}
@@ -76,15 +63,13 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		return refuse("the machine set has no bootstrap configuration template")
 	}
 
-	// A machine set bootstrap configuration that is not a TalosConfigTemplate, or is bootstrap
-	// data instead of a template, is not an error: it is just a change this hook cannot patch, so
-	// the hook answers Success with no patch and Cluster API rolls the MachineSet out.
+	// A bootstrap template that is not a TalosConfigTemplate is not an error: the hook cannot patch
+	// it, so Cluster API rolls the MachineSet out.
 	if configKind(req.Current.BootstrapConfigTemplate) != "TalosConfigTemplate" || configKind(req.Desired.BootstrapConfigTemplate) != "TalosConfigTemplate" {
 		return refuse("the bootstrap configuration template of the machine set is not a TalosConfigTemplate")
 	}
 
-	// A Kubernetes version change is handled in place only when it is the next minor version, the
-	// way talosctl upgrade-k8s upgrades a node.
+	// A Kubernetes version change is handled in place only for the next minor version.
 	if current.Version != desired.Version && !kubernetesVersionUpgrade(current.Version, desired.Version) {
 		return refuse("the Kubernetes version changes")
 	}
@@ -92,10 +77,8 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	ctx, cancel := h.requestContext(ctx)
 	defer cancel()
 
-	// The machine configuration of a MachineSet rollout is the configuration the template renders
-	// for the Machines of the machine set. A configuration the hooks cannot render is answered with
-	// Success and no patch, which leaves the MachineSet different from its desired state and makes
-	// Cluster API roll it out.
+	// The machine configuration of the rollout is the one the template renders for the Machines of
+	// the set.
 	machines, err := h.machineSetMachines(ctx, req)
 	if err != nil {
 		return refuse(err.Error())
@@ -140,11 +123,8 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 			continue
 		}
 
-		// The reboot path guard of planInPlaceUpdate is the cheap half; this DryRun against the node
-		// of the Machine its configuration was rendered for is the authoritative one, and it is what
-		// decides a change Talos only applies after a reboot, such as machine/env on Talos v1.12. A
-		// Machine whose node cannot be reached, or which does not answer, has not approved the
-		// machine configuration, so no Machine of the set is updated in place.
+		// The node DryRun is the authoritative reboot check: a Machine whose node cannot be reached
+		// or does not answer has not approved the configuration, so the set is not updated in place.
 		endpoint, applier, err := h.node(ctx, machine)
 		if err != nil {
 			return refuse(fmt.Sprintf("machine %q of the machine set %q cannot be reached for the DryRun of its machine configuration: %v", machine.Name, machineSet, err))
@@ -166,10 +146,8 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	return patchMachineSet(h, req, resp, operations, versionChange)
 }
 
-// machineSetMachines reads the live Machines of the machine set. It returns no Machines and no
-// error when the extension has no reader for them, exactly like the other capabilities of the
-// metadata reader: the machine configuration is then planned from the template, as there is no node
-// to render it for.
+// machineSetMachines reads the live Machines of the machine set. Without a reader for them the
+// machine configuration is planned from the template, as there is no node to render it for.
 func (h *Handler) machineSetMachines(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest) ([]clusterv1.Machine, error) {
 	machineSet := req.Current.MachineSet.Name
 
@@ -192,12 +170,9 @@ func (h *Handler) machineSetMachines(ctx context.Context, req *runtimehooksv1.Ca
 	return machines, nil
 }
 
-// patchMachineSet patches the two objects a MachineSet rollout can be patched into its desired
-// state: the TalosConfigTemplate carrying the machine configuration and the Kubernetes version of
-// the MachineSet template. Talos answers a configuration it can only apply after a boot with a mode
-// other than NO_REBOOT, and an older Talos release refuses an immediate-mode apply outright, for
-// example machine/env on Talos v1.12: such a Machine is DryRun before it is patched, and a machine
-// set with a Machine that never approved the configuration gets no patch at all.
+// patchMachineSet patches the TalosConfigTemplate carrying the machine configuration and the
+// Kubernetes version of the MachineSet template. A machine set with a Machine that never approved the
+// configuration gets no patch at all.
 func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse, operations int, versionChange bool) error {
 	if operations > 0 {
 		patch, err := configPatch(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
@@ -229,9 +204,8 @@ func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest,
 }
 
 // machineOfSet returns a live Machine of a machine set with the Kubernetes version the machine set
-// template describes. The Machine keeps its own name and infrastructure reference, which is what
-// resolves the metadata secret the infrastructure provider (Metal3/CAPM3) wrote for it, so every
-// Machine of the set is rendered with its own metadata.
+// template describes, keeping its own name and infrastructure reference so it renders with its own
+// metadata.
 func machineOfSet(machineSet clusterv1.MachineSet, machine clusterv1.Machine) clusterv1.Machine {
 	rendered := machine.DeepCopy()
 	rendered.Spec.Version = machineSet.Spec.Template.Spec.Version

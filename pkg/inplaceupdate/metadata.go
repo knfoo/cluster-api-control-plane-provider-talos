@@ -1,16 +1,13 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-// Read access to the management cluster objects the in-place update hooks need: the
-// addresses the infrastructure provider reported for a Machine, the Cluster of the
-// machine, the Talos secrets bundle CABPT generates a configuration from, and the
-// infrastructure metadata secrets a TalosConfig's metadataFrom points at.
+// Read access to the management cluster objects the in-place update hooks need: the addresses
+// the infrastructure provider reported for a Machine, its Cluster, the Talos secrets bundle a
+// configuration is generated from, and the metadata secrets a TalosConfig's metadataFrom points at.
 //
-// The reader is always built from the manager's client, because the hooks are served by
-// the CACPPT manager itself: a hook request carries only the spec of the objects, so the
-// Machine addresses and the cluster's talosconfig are read here. The rules are the ones
-// config/rbac/role.yaml already grants the manager.
+// A hook request carries only the spec of the objects, so the Machine addresses and the cluster's
+// talosconfig are read here.
 package inplaceupdate
 
 import (
@@ -32,10 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// MetadataReader reads the objects the hooks need to render a machine configuration and to
-// reach the node it is applied to. Secret returns nil data when the secret does not exist,
-// which is the normal transient state of a Metal3/CAPM3 metadata secret that the
-// infrastructure provider has not created yet.
+// MetadataReader reads the objects the hooks need to render a machine configuration and reach the
+// node it is applied to. Secret returns nil data when the secret does not exist.
 type MetadataReader interface {
 	// Cluster returns the Cluster object of a machine.
 	Cluster(ctx context.Context, namespace, name string) (*clusterv1.Cluster, error)
@@ -43,40 +38,30 @@ type MetadataReader interface {
 	// Secret returns the data of a secret, or nil when the secret does not exist.
 	Secret(ctx context.Context, namespace, name string) (map[string][]byte, error)
 
-	// MachineAddresses returns the addresses of a machine in the order Cluster API reports
-	// them in Machine status.addresses, or nil when the Machine does not exist yet or has no
-	// addresses. Machine status.addresses is a list of MachineAddress objects, not a list of
-	// strings, and a hook request carries only the spec of the objects, not their status, so
-	// this is how a hook reaches a node.
+	// MachineAddresses returns the addresses of a machine, in the order Cluster API reports them
+	// in Machine status.addresses. A hook request carries only specs, so this is how a hook
+	// reaches a node.
 	MachineAddresses(ctx context.Context, namespace, name string) ([]clusterv1.MachineAddress, error)
 }
 
-// ControlPlaneMachineReader lists the control-plane Machines of a cluster. It is an
-// optional capability of a MetadataReader: the bootstrap provider's control-plane controller
-// labels every control-plane Machine with the cluster name and the control-plane label, so the
-// hook can find the peers of the machine it is updating and wait for the whole control plane to
-// reach the target Kubernetes version before syncing the bootstrap manifests to the workload
-// cluster.
+// ControlPlaneMachineReader lists the control-plane Machines of a cluster. It is an optional
+// capability of a MetadataReader: the hooks use it to wait for the whole control plane to reach the
+// target Kubernetes version before syncing the bootstrap manifests.
 type ControlPlaneMachineReader interface {
 	// ControlPlaneMachines returns the Machines of the cluster's control plane.
 	ControlPlaneMachines(ctx context.Context, namespace, clusterName string) ([]clusterv1.Machine, error)
 }
 
-// MachineSetMachineReader lists the Machines Cluster API currently assigns to a machine
-// set. It is an optional capability of a MetadataReader, like ControlPlaneMachineReader: the
-// CanUpdateMachineSet request carries no Machine objects, so the hook has to read the
-// management cluster to find a live Machine of the machine set it can DryRun the machine
-// configuration against. Cluster API labels every Machine of a machine set with the name of
-// the set.
+// MachineSetMachineReader lists the Machines Cluster API currently assigns to a machine set. It is
+// an optional capability of a MetadataReader: a CanUpdateMachineSet request carries no Machine
+// objects, so the hook reads the management cluster to find a live Machine it can DryRun against.
 type MachineSetMachineReader interface {
 	// MachineSetMachines returns the Machines of the machine set, or an empty list when the
 	// machine set has no Machines yet.
 	MachineSetMachines(ctx context.Context, namespace, machineSetName string) ([]clusterv1.Machine, error)
 }
 
-// NewKubeMetadataReader builds a reader that reads from the management cluster with
-// the given client. The rules the reader needs are already in config/rbac/role.yaml
-// (secrets get;list;watch, machines get;list;watch and the bootstrap/cluster API groups).
+// NewKubeMetadataReader builds a reader that reads from the management cluster with the given client.
 func NewKubeMetadataReader(c client.Client) MetadataReader {
 	return &kubeMetadataReader{client: c}
 }
@@ -130,10 +115,8 @@ func (r *kubeMetadataReader) MachineSetMachines(ctx context.Context, namespace, 
 	return machines, nil
 }
 
-// listMachines reads the Machines of namespace carrying the given labels. A MachineSet name is
-// unique within its namespace only, so a machine set with the same name in another namespace does
-// not contribute its Machines: the list is restricted to the namespace of the machine set, the way
-// the controllers of Cluster API list the objects of the namespace they reconcile.
+// listMachines reads the Machines of namespace carrying the given labels. A machine set name is
+// unique within its namespace only, so the list is restricted to that namespace.
 func (r *kubeMetadataReader) listMachines(ctx context.Context, namespace string, labels map[string]string) ([]clusterv1.Machine, error) {
 	list := &clusterv1.MachineList{}
 
@@ -158,9 +141,7 @@ func (r *kubeMetadataReader) Secret(ctx context.Context, namespace, name string)
 	return secret.Data, nil
 }
 
-// metadataSecret resolves the metadata secret a TalosConfig's metadataFrom points at with the
-// bootstrap provider's exported pkg/machineconfig.MetadataSecret, so the hooks and the bootstrap
-// controller read the same secret with the same defaults.
+// metadataSecret resolves the metadata secret a TalosConfig's metadataFrom points at.
 func metadataSecret(spec cabptv1beta1.TalosConfigSpec, machine clusterv1.Machine) (string, string, error) {
 	return machineconfig.MetadataSecret(&spec, machine.Spec.InfrastructureRef.Name)
 }
@@ -171,15 +152,9 @@ func secretsBundleSecretName(clusterName string) string {
 	return clusterName + "-talos"
 }
 
-// machineConfigBase returns the base machine configuration of a TalosConfig and the
-// standard patches the bootstrap provider adds to a generated one. A TalosConfig that
-// supplies its own data starts from that data; a generateType TalosConfig is generated by
-// the bootstrap provider's pkg/machineconfig.Generate, which the hooks reach through
-// the go.mod replace. The hooks resolve only the inputs (the Cluster, the cluster's
-// Talos secrets bundle, the Kubernetes version and the hostname source) and hands them to
-// Generate.
-//
-// Follows the bootstrap provider's generateConfigs and its secrets bundle loading.
+// machineConfigBase returns the base machine configuration of a TalosConfig and the standard
+// patches the bootstrap provider adds to a generated one. A TalosConfig that supplies its own data
+// starts from that data; a generateType TalosConfig is generated by the bootstrap provider.
 func (h *Handler) machineConfigBase(ctx context.Context, spec cabptv1beta1.TalosConfigSpec, machine clusterv1.Machine) (string, []string, error) {
 	switch spec.GenerateType {
 	case "none", "":
@@ -230,10 +205,8 @@ func (h *Handler) machineConfigBase(ctx context.Context, spec cabptv1beta1.Talos
 	})
 }
 
-// clusterSecretsBundle reads the Talos secrets bundle the bootstrap provider generated for
-// the cluster. The hooks never create a bundle: without one the machine configuration
-// cannot be rendered and the machine is rolled out instead.
-// Ported from the read branch of the bootstrap provider's getSecretsBundle.
+// clusterSecretsBundle reads the Talos secrets bundle the bootstrap provider generated for the
+// cluster. Without a bundle the machine configuration cannot be rendered and the machine rolls out.
 func (h *Handler) clusterSecretsBundle(ctx context.Context, cluster *clusterv1.Cluster, namespace string) (*secrets.Bundle, error) {
 	name := secretsBundleSecretName(cluster.Name)
 
@@ -256,8 +229,7 @@ func (h *Handler) clusterSecretsBundle(ctx context.Context, cluster *clusterv1.C
 		return bundle, nil
 	}
 
-	// The legacy bundle format, still present on clusters bootstrapped before the bundle
-	// key was introduced.
+	// The legacy bundle format is still present on some clusters.
 	if err := yaml.Unmarshal(data["certs"], &bundle.Certs); err != nil {
 		return nil, errors.Wrapf(err, "decoding the Talos certificates of cluster %q", cluster.Name)
 	}
@@ -276,9 +248,8 @@ func (h *Handler) clusterSecretsBundle(ctx context.Context, cluster *clusterv1.C
 }
 
 // templateContext builds the data pkg/machineconfig.TemplateData renders the strategicPatches
-// templates with, following resolveTemplateData of the bootstrap provider. It returns nil when
-// the TalosConfig uses no templates, and metadataPending=true while the metadata secret
-// metadataFrom names, which the infrastructure provider (Metal3/CAPM3) creates after the
+// templates with. It returns nil when the TalosConfig uses no templates, and metadataPending while
+// the metadata secret metadataFrom names, which the infrastructure provider creates after the
 // bootstrap data, does not exist.
 func (h *Handler) templateContext(ctx context.Context, spec cabptv1beta1.TalosConfigSpec, machine clusterv1.Machine) (map[string]any, bool, error) {
 	if spec.MetadataFrom == nil && len(spec.TemplateVariables) == 0 {
