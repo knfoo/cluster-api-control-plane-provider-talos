@@ -69,8 +69,9 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		return refuse("the bootstrap configuration template of the machine set is not a TalosConfigTemplate")
 	}
 
-	// A Kubernetes version change is handled in place only for the next minor version.
-	if current.Version != desired.Version && !kubernetesVersionUpgrade(current.Version, desired.Version) {
+	// A Kubernetes version change is handled in place for a newer patch of the same minor
+	// version and for the next minor version.
+	if current.Version != desired.Version && !inPlaceKubernetesVersionUpgrade(current.Version, desired.Version) {
 		return refuse("the Kubernetes version changes")
 	}
 

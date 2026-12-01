@@ -91,11 +91,12 @@ func upgradeComponents(status NodeStatus) []kubernetesComponent {
 	return kubernetesComponents[len(kubernetesComponents)-1:]
 }
 
-// kubernetesVersionUpgrade reports whether the Kubernetes version of a Machine changes to
-// the next minor version, the only Kubernetes version change handled in place. Talos
-// supports the versions around the one it ships (compatibility.SupportedKubernetesVersions),
-// so a jump of more than one minor version stays a rollout.
-func kubernetesVersionUpgrade(current, desired string) bool {
+// inPlaceKubernetesVersionUpgrade reports whether the Kubernetes version of a Machine can move
+// from the current to the desired version in place: a newer patch release of the same minor
+// version, or the next minor version. Talos supports the Kubernetes versions around the one it
+// ships, so a downgrade, a jump of more than one minor version and a major version change stay
+// rollouts.
+func inPlaceKubernetesVersionUpgrade(current, desired string) bool {
 	currentVersion, err := version.Parse(current)
 	if err != nil {
 		return false
@@ -106,7 +107,15 @@ func kubernetesVersionUpgrade(current, desired string) bool {
 		return false
 	}
 
-	return currentVersion.Major() == desiredVersion.Major() && desiredVersion.Minor() == currentVersion.Minor()+1
+	if currentVersion.Major() != desiredVersion.Major() {
+		return false
+	}
+
+	if currentVersion.Minor() == desiredVersion.Minor() {
+		return desiredVersion.Patch() > currentVersion.Patch()
+	}
+
+	return desiredVersion.Minor() == currentVersion.Minor()+1
 }
 
 // componentsAtTarget reports whether every Kubernetes component the node runs already

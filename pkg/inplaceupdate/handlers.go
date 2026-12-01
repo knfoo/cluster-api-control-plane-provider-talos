@@ -138,7 +138,7 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		return nil
 	}
 
-	if req.Current.Machine.Spec.Version != req.Desired.Machine.Spec.Version && !kubernetesVersionUpgrade(req.Current.Machine.Spec.Version, req.Desired.Machine.Spec.Version) {
+	if req.Current.Machine.Spec.Version != req.Desired.Machine.Spec.Version && !inPlaceKubernetesVersionUpgrade(req.Current.Machine.Spec.Version, req.Desired.Machine.Spec.Version) {
 		return refuse("the Kubernetes version changes")
 	}
 

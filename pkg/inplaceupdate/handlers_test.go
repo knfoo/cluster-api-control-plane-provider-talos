@@ -676,9 +676,65 @@ func TestCanUpdateMachineInPlaceKubernetesVersion(t *testing.T) {
 	}
 }
 
+// TestCanUpdateMachineInPlaceForKubernetesPatchVersion checks that a newer patch release of the
+// Kubernetes version a control-plane Machine runs is handled in place like the next minor version:
+// the Machine is patched with the new version and the node DryRuns the staged machine configuration.
+// A patch downgrade, a jump of more than one minor version and a major version still roll out.
+func TestCanUpdateMachineInPlaceForKubernetesPatchVersion(t *testing.T) {
+	g := NewWithT(t)
+
+	tests := []struct {
+		name    string
+		current string
+		desired string
+		accepts bool
+	}{
+		{name: "a newer patch of the same minor version", current: "v1.37.2", desired: "v1.37.3", accepts: true},
+		{name: "the next minor version with a patch", current: "v1.36.6", desired: "v1.37.2", accepts: true},
+		{name: "a patch downgrade", current: "v1.37.3", desired: "v1.37.2", accepts: false},
+		{name: "two minor versions", current: "v1.35.1", desired: "v1.37.0", accepts: false},
+		{name: "a major version", current: "v1.37.2", desired: "v2.0.0", accepts: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			applier := newFakeApplier()
+			applier.node = controlPlaneNode()
+			handler := fakeHandler(applier, clusterMetadata())
+
+			resp := &runtimehooksv1.CanUpdateMachineResponse{}
+			handler.CanUpdateMachine(context.Background(),
+				canUpdateRequest(talosConfig("talosconfig-1", baseConfig), talosConfig("talosconfig-1", baseConfig), "talos-image", test.current, test.desired),
+				resp,
+			)
+
+			if !test.accepts {
+				expectNoInPlaceUpdate(g, resp, applier)
+
+				return
+			}
+
+			g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+			g.Expect(resp.MachinePatch.PatchType).To(Equal(runtimehooksv1.JSONPatchType))
+
+			ops := []jsonPatchOp{}
+			g.Expect(json.Unmarshal(resp.MachinePatch.Patch, &ops)).To(Succeed())
+			g.Expect(ops).To(ContainElement(jsonPatchOp{Op: "replace", Path: "/spec/version", Value: test.desired}))
+
+			g.Expect(resp.BootstrapConfigPatch.Patch).To(BeEmpty())
+			g.Expect(resp.InfrastructureMachinePatch.Patch).To(BeEmpty())
+			g.Expect(applier.dryRunRuns).To(Equal(1))
+			g.Expect(applier.applyRuns).To(BeZero())
+
+			g.Expect(firstComponentNotAtTarget(applier.node, test.desired)).To(Equal("kube-apiserver"), "the node does not start the Kubernetes update at kube-apiserver")
+			g.Expect(applier.dryRunConfigs[0]).To(ContainSubstring("kube-apiserver:"+test.desired), "the staged machine configuration does not move kube-apiserver to %s", test.desired)
+		})
+	}
+}
+
 // TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion checks that Talos, which supports the
-// Kubernetes versions around the one it ships, rolls out a jump of more than one minor version, a patch
-// version and a downgrade.
+// Kubernetes versions around the one it ships, rolls out a jump of more than one minor version, a
+// downgrade, a major version and an unparsable version.
 func TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion(t *testing.T) {
 	g := NewWithT(t)
 
@@ -688,8 +744,9 @@ func TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion(t *testing.T) {
 		desired string
 	}{
 		{name: "two minor versions", current: "v1.33.1", desired: "v1.35.0"},
-		{name: "a patch version", current: "v1.33.1", desired: "v1.33.2"},
+		{name: "a patch downgrade", current: "v1.33.2", desired: "v1.33.1"},
 		{name: "a downgrade", current: "v1.34.0", desired: "v1.33.1"},
+		{name: "a major version", current: "v1.33.1", desired: "v2.0.0"},
 		{name: "an unparsable version", current: "v1.33.1", desired: "not-a-version"},
 	}
 
@@ -712,55 +769,54 @@ func TestCanUpdateMachineRolloutForNonAdjacentKubernetesVersion(t *testing.T) {
 
 // TestUpdateMachineKubernetesVersionStages checks that UpdateMachine moves the control-plane
 // components in the order talosctl upgrade-k8s uses - kube-apiserver, kube-controller-manager,
-// kube-scheduler, kube-proxy, kubelet - and reports progress until the node runs every
-// component at the target version.
+// kube-scheduler, kube-proxy, kubelet - for the next minor version and for a newer patch release
+// of the same minor, and reports progress until the node runs every component at the target.
 func TestUpdateMachineKubernetesVersionStages(t *testing.T) {
 	g := NewWithT(t)
 
-	applier := newFakeApplier()
-	applier.node = controlPlaneNode()
-	handler := fakeHandler(applier, clusterMetadata())
+	for _, target := range []string{"v1.34.0", "v1.33.2"} {
+		applier := newFakeApplier()
+		applier.node = controlPlaneNode()
+		handler := fakeHandler(applier, clusterMetadata())
 
-	request := &runtimehooksv1.UpdateMachineRequest{
-		Desired: runtimehooksv1.UpdateMachineRequestObjects{
-			Machine:               machine("control-plane-1", "v1.34.0"),
-			InfrastructureMachine: infraMachine("talos-image"),
-			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
-		},
-	}
+		request := &runtimehooksv1.UpdateMachineRequest{
+			Desired: runtimehooksv1.UpdateMachineRequestObjects{
+				Machine:               machine("control-plane-1", target),
+				InfrastructureMachine: infraMachine("talos-image"),
+				BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+			},
+		}
 
-	for index, component := range kubernetesComponents {
-		resp := &runtimehooksv1.UpdateMachineResponse{}
-		handler.UpdateMachine(context.Background(), request, resp)
+		for index, component := range kubernetesComponents {
+			resp := &runtimehooksv1.UpdateMachineResponse{}
+			handler.UpdateMachine(context.Background(), request, resp)
 
-		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
-		g.Expect(resp.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+			g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+			g.Expect(resp.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
 
-		g.Expect(componentAtTarget(component.image(applier.node), "v1.34.0")).To(BeTrue(), "machine configuration for %q did not advance %s", component.name, component.name)
+			g.Expect(componentAtTarget(component.image(applier.node), target)).To(BeTrue(), "machine configuration did not advance %s to %s", component.name, target)
 
-		if index+1 < len(kubernetesComponents) {
-			next := kubernetesComponents[index+1]
+			if index+1 < len(kubernetesComponents) {
+				next := kubernetesComponents[index+1]
 
-			g.Expect(componentAtTarget(next.image(applier.node), "v1.34.0")).To(BeFalse(), "%s was upgraded before %s", next.name, component.name)
+				g.Expect(componentAtTarget(next.image(applier.node), target)).To(BeFalse(), "%s was upgraded before %s", next.name, component.name)
+			}
+		}
+
+		g.Expect(applier.applyRuns).To(Equal(len(kubernetesComponents)))
+
+		done := &runtimehooksv1.UpdateMachineResponse{}
+		handler.UpdateMachine(context.Background(), request, done)
+
+		g.Expect(done.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+		g.Expect(done.RetryAfterSeconds).To(BeZero())
+		g.Expect(componentsAtTarget(applier.node, target)).To(BeTrue())
+
+		applied := applier.applied["10.0.0.1"]
+		for _, component := range kubernetesComponents {
+			g.Expect(applied).To(ContainSubstring(component.name+":"+target), "the applied machine configuration does not run %s at %s", component.name, target)
 		}
 	}
-
-	g.Expect(applier.applyRuns).To(Equal(len(kubernetesComponents)))
-
-	done := &runtimehooksv1.UpdateMachineResponse{}
-	handler.UpdateMachine(context.Background(), request, done)
-
-	g.Expect(done.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
-	g.Expect(done.RetryAfterSeconds).To(BeZero())
-	g.Expect(applier.applyRuns).To(Equal(len(kubernetesComponents)))
-	g.Expect(componentsAtTarget(applier.node, "v1.34.0")).To(BeTrue())
-
-	applied := applier.applied["10.0.0.1"]
-	g.Expect(applied).To(ContainSubstring("kube-apiserver:v1.34.0"))
-	g.Expect(applied).To(ContainSubstring("kube-controller-manager:v1.34.0"))
-	g.Expect(applied).To(ContainSubstring("kube-scheduler:v1.34.0"))
-	g.Expect(applied).To(ContainSubstring("kube-proxy:v1.34.0"))
-	g.Expect(applied).To(ContainSubstring("kubelet:v1.34.0"))
 }
 
 // machineWithUpdatingCondition is a Machine the Machine controller marks as being updated in

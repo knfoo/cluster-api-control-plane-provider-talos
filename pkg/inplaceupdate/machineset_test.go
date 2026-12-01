@@ -170,6 +170,55 @@ func TestCanUpdateMachineSetInPlaceForKubernetesVersion(t *testing.T) {
 	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
 }
 
+// TestCanUpdateMachineSetInPlaceForKubernetesPatchVersion checks that a newer patch release of the
+// Kubernetes version of a MachineSet template is patched on the MachineSet, as the next minor version
+// is, while a patch downgrade, a jump of more than one minor version and a major version are not.
+func TestCanUpdateMachineSetInPlaceForKubernetesPatchVersion(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		name           string
+		version        string
+		desiredVersion string
+		accepts        bool
+	}{
+		{name: "a newer patch of the same minor version", version: "v1.37.2", desiredVersion: "v1.37.3", accepts: true},
+		{name: "the next minor version with a patch", version: "v1.36.6", desiredVersion: "v1.37.2", accepts: true},
+		{name: "a patch downgrade", version: "v1.37.3", desiredVersion: "v1.37.2", accepts: false},
+		{name: "a jump of two minor versions", version: "v1.35.1", desiredVersion: "v1.37.0", accepts: false},
+		{name: "a major version", version: "v1.37.2", desiredVersion: "v2.0.0", accepts: false},
+	} {
+		applier := newFakeApplier()
+		handler := fakeHandler(applier, clusterMetadata())
+
+		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+		handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(
+			workerMachineSet("workers", test.version, "talosconfig-1"),
+			workerMachineSet("workers", test.desiredVersion, "talosconfig-1"),
+			talosConfigTemplate("talosconfig-1", baseConfig),
+			talosConfigTemplate("talosconfig-1", baseConfig),
+			infraMachineTemplate("infra-template", "talos-image"),
+		), resp)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.name)
+
+		if !test.accepts {
+			g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), "%s: the machine set is rolled out", test.name)
+			g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
+
+			continue
+		}
+
+		g.Expect(resp.MachineSetPatch.PatchType).To(Equal(runtimehooksv1.JSONPatchType))
+		g.Expect(unmarshalPatch(resp.MachineSetPatch.Patch)).To(ContainElement(jsonPatchOp{
+			Op:    "replace",
+			Path:  "/spec/template/spec/version",
+			Value: test.desiredVersion,
+		}))
+		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
+	}
+}
+
 // TestCanUpdateMachineSetInPlaceForTemplateAndKubernetesVersion checks both patches together,
 // the combination the e2e scenario inplace_workers drives.
 func TestCanUpdateMachineSetInPlaceForTemplateAndKubernetesVersion(t *testing.T) {
