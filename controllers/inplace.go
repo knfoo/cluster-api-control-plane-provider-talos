@@ -41,6 +41,9 @@ import (
 // +kubebuilder:rbac:groups=runtime.cluster.x-k8s.io,resources=extensionconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;list;watch
 
+// TalosEndpoint is the address rule the in-place update hooks use to reach a Machine's Talos API.
+var TalosEndpoint = talosEndpoint
+
 // RuntimeClient is the Runtime SDK client needed to decide whether a Machine can be updated in place.
 // Cluster API's own client and extension registry are internal packages a provider cannot import, so the
 // extension lookup and hook call are implemented here.

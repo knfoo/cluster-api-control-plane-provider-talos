@@ -24,13 +24,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// TalosEndpoint returns the address to use as a Talos API endpoint, and false if the address can't be one.
+// talosEndpoint returns the address to use as a Talos API endpoint, and false if the address can't be one.
 //
 // Link-local addresses are skipped: they are only reachable on the link of the node, and an IPv6 link-local address
 // carries a zone (e.g. "fe80::1%eth0") that is not valid in the gRPC target the Talos client builds from its
 // endpoints, so a single one of them breaks the client for every endpoint. Infrastructure providers such as Metal3
 // report them in the Machine addresses. Addresses that are not IPs (host names) are kept as they are.
-func TalosEndpoint(address string) (string, bool) {
+func talosEndpoint(address string) (string, bool) {
 	if address == "" {
 		return "", false
 	}
@@ -47,10 +47,10 @@ func TalosEndpoint(address string) (string, bool) {
 	return ip.WithZone("").String(), true
 }
 
-// talosEndpoints converts the addresses with TalosEndpoint, and also returns the non-empty addresses it skipped.
+// talosEndpoints converts the addresses with talosEndpoint, and also returns the non-empty addresses it skipped.
 func talosEndpoints(addresses []string) (endpoints, skipped []string) {
 	for _, address := range addresses {
-		if endpoint, ok := TalosEndpoint(address); ok {
+		if endpoint, ok := talosEndpoint(address); ok {
 			endpoints = append(endpoints, endpoint)
 		} else if address != "" {
 			skipped = append(skipped, address)

@@ -36,9 +36,9 @@ func TestTalosEndpoint(t *testing.T) {
 		{name: "empty", address: ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := TalosEndpoint(tt.address)
+			got, ok := talosEndpoint(tt.address)
 			if got != tt.want || ok != tt.wantOK {
-				t.Fatalf("TalosEndpoint(%q) = %q, %v, want %q, %v", tt.address, got, ok, tt.want, tt.wantOK)
+				t.Fatalf("talosEndpoint(%q) = %q, %v, want %q, %v", tt.address, got, ok, tt.want, tt.wantOK)
 			}
 		})
 	}
