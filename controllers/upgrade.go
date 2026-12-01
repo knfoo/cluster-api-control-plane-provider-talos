@@ -45,6 +45,12 @@ func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 			return r.scaleDownControlPlane(ctx, cluster, tcp, controlPlane, machinesRequireUpgrade)
 		}
 
+		// An in-place update is only tried while the control plane has fewer Machines up to date than
+		// desired. Once every desired Machine is up to date the extra Machine is removed.
+		if int32(controlPlane.UpToDateMachines().Len()) >= tcp.Spec.GetReplicas() {
+			return r.scaleDownControlPlane(ctx, cluster, tcp, controlPlane, machinesRequireUpgrade)
+		}
+
 		// The Machine the rollout would delete is the one the in-place update is tried on first.
 		deleteMachine, err := selectMachineForScaleDown(ctx, controlPlane, machinesRequireUpgrade)
 		if err != nil {
