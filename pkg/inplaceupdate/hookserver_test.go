@@ -42,7 +42,7 @@ func TestManagerServesTheInPlaceUpdateHooks(t *testing.T) {
 	})
 	g.Expect(err).NotTo(HaveOccurred())
 
-	handler := NewHandler(fake.NewClientBuilder().Build(), logr.Discard())
+	handler := NewHandler(fake.NewClientBuilder().Build(), logr.Discard(), everyAddressIsAnEndpoint)
 
 	for _, extensionHandler := range []runtimeserver.ExtensionHandler{
 		{Hook: runtimehooksv1.CanUpdateMachine, Name: "talos-can-update-machine", HandlerFunc: handler.CanUpdateMachine},

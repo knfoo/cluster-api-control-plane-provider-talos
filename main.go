@@ -249,8 +249,9 @@ func setupInPlaceUpdateHooks(mgr ctrl.Manager, tlsOpts []func(*tls.Config)) erro
 	}
 
 	// The hooks read the Machine, its status addresses and the talosconfig secret of its cluster
-	// with the manager's client, the same client the controllers use.
-	handler := inplaceupdate.NewHandler(mgr.GetClient(), ctrl.Log.WithName("controllers").WithName("InPlaceUpdates"))
+	// with the manager's client, the same client the controllers use. The address rule is the one
+	// the controllers use to reach the Talos API of a Machine.
+	handler := inplaceupdate.NewHandler(mgr.GetClient(), ctrl.Log.WithName("controllers").WithName("InPlaceUpdates"), controllers.TalosEndpoint)
 
 	for _, extensionHandler := range []runtimeserver.ExtensionHandler{
 		{Hook: runtimehooksv1.CanUpdateMachine, Name: "talos-can-update-machine", HandlerFunc: handler.CanUpdateMachine},

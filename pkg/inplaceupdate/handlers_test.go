@@ -32,7 +32,7 @@ import (
 func fakeHandler(applier Applier, metadata MetadataReader) *Handler {
 	handler := newHandler(metadata, logr.Discard(), 0, func(_ string, _ *talosconfig.Config) Applier {
 		return applier
-	})
+	}, everyAddressIsAnEndpoint)
 	handler.manifestSyncer = nil
 
 	return handler
@@ -1344,7 +1344,7 @@ func TestManagerHooksReadTheTalosConfigAndAddressOfTheirCluster(t *testing.T) {
 		configs[clusterName] = config
 
 		return appliers[clusterName]
-	})
+	}, linkLocalEndpointRule)
 	handler.manifestSyncer = nil
 
 	cases := []struct {

@@ -7,8 +7,10 @@ package inplaceupdate
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 
+	"github.com/go-logr/logr"
 	. "github.com/onsi/gomega"
 	cabptv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/pkg/machineconfig"
@@ -75,6 +77,32 @@ func TestMachineAddressesOfAMachineWithoutAddresses(t *testing.T) {
 	g.Expect(addresses).To(BeEmpty())
 }
 
+// everyAddressIsAnEndpoint accepts any non-empty address, so the tests below read the address order
+// on its own.
+func everyAddressIsAnEndpoint(address string) (string, bool) {
+	return address, address != ""
+}
+
+// linkLocalEndpointRule is the rule a manager hands the handler: a link-local address is reachable
+// only on the node's own link and an IPv6 link-local address carries a zone the Talos client's gRPC
+// target cannot take, so it is not a Talos API endpoint.
+func linkLocalEndpointRule(address string) (string, bool) {
+	if address == "" {
+		return "", false
+	}
+
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return address, true
+	}
+
+	if ip.IsLinkLocalUnicast() {
+		return "", false
+	}
+
+	return ip.WithZone("").String(), true
+}
+
 // TestPickMachineAddressPrefersTheInternalAddress checks which of the reported addresses a
 // hook addresses the Talos API at: Talos serves its API on the node's own network, so the
 // internal address comes before an external one, and any address is used when the provider
@@ -85,41 +113,62 @@ func TestPickMachineAddressPrefersTheInternalAddress(t *testing.T) {
 	g.Expect(pickMachineAddress([]clusterv1.MachineAddress{
 		{Type: clusterv1.MachineExternalIP, Address: "203.0.113.10"},
 		{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"},
-	})).To(Equal("10.0.0.5"))
+	}, everyAddressIsAnEndpoint)).To(Equal("10.0.0.5"))
 
 	g.Expect(pickMachineAddress([]clusterv1.MachineAddress{
 		{Type: clusterv1.MachineExternalDNS, Address: "worker.example.com"},
 		{Type: clusterv1.MachineInternalDNS, Address: "worker.internal"},
-	})).To(Equal("worker.internal"))
+	}, everyAddressIsAnEndpoint)).To(Equal("worker.internal"))
 
 	g.Expect(pickMachineAddress([]clusterv1.MachineAddress{
 		{Type: clusterv1.MachineExternalIP, Address: "203.0.113.10"},
-	})).To(Equal("203.0.113.10"))
+	}, everyAddressIsAnEndpoint)).To(Equal("203.0.113.10"))
 
-	g.Expect(pickMachineAddress(nil)).To(BeEmpty())
+	g.Expect(pickMachineAddress(nil, everyAddressIsAnEndpoint)).To(BeEmpty())
 }
 
-// TestPickMachineAddressSkipsLinkLocalAddresses checks the rule the provider applies to every
-// Talos API endpoint (pkg/inplaceupdate TalosEndpoint, used by controllers/configs.go too): a
-// link-local address is only reachable on the node's own link and an IPv6 link-local address
-// carries a zone the Talos client's gRPC target cannot take, so a hook never uses one, even
-// when Metal3 reports it as the only internal address of the Machine.
+// TestPickMachineAddressSkipsLinkLocalAddresses checks the endpoint rule the handler was built with
+// is applied to every address the provider reported, even when it is the only internal address of
+// the Machine.
 func TestPickMachineAddressSkipsLinkLocalAddresses(t *testing.T) {
 	g := NewWithT(t)
 
 	g.Expect(pickMachineAddress([]clusterv1.MachineAddress{
 		{Type: clusterv1.MachineInternalIP, Address: "fe80::1%eth0"},
 		{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"},
-	})).To(Equal("10.0.0.5"))
+	}, linkLocalEndpointRule)).To(Equal("10.0.0.5"))
 
 	g.Expect(pickMachineAddress([]clusterv1.MachineAddress{
 		{Type: clusterv1.MachineInternalIP, Address: "169.254.1.1"},
 		{Type: clusterv1.MachineExternalIP, Address: "203.0.113.10"},
-	})).To(Equal("203.0.113.10"))
+	}, linkLocalEndpointRule)).To(Equal("203.0.113.10"))
 
 	g.Expect(pickMachineAddress([]clusterv1.MachineAddress{
 		{Type: clusterv1.MachineInternalIP, Address: "169.254.1.1"},
-	})).To(BeEmpty())
+	}, linkLocalEndpointRule)).To(BeEmpty())
+}
+
+// TestHandlerMachineAddressUsesTheEndpointRuleItsCallerSets checks the hook reaches a machine's
+// Talos API at the address the endpoint rule it was built with accepts: the internal address the
+// provider reported is skipped when that rule rejects it.
+func TestHandlerMachineAddressUsesTheEndpointRuleItsCallerSets(t *testing.T) {
+	g := NewWithT(t)
+
+	machine := &clusterv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1", Namespace: "default"},
+		Status: clusterv1.MachineStatus{
+			Addresses: clusterv1.MachineAddresses{
+				{Type: clusterv1.MachineInternalIP, Address: "169.254.1.1"},
+				{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"},
+			},
+		},
+	}
+
+	handler := newHandler(NewKubeMetadataReader(metadataClient(machine)), logr.Discard(), 0, nil, linkLocalEndpointRule)
+
+	address, err := handler.machineAddress(context.Background(), *machine)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(address).To(Equal("10.0.0.5"))
 }
 
 // TestMetadataSecretResolvesThroughTheBootstrapProvider checks the hooks resolve the metadata secret

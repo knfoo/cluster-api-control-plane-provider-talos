@@ -1,6 +1,6 @@
 # In-place update hooks served by the CACPPT manager; an operator applies this ExtensionConfig to register them.
 # The hooks run only when the InPlaceUpdates feature gate is enabled and use the webhook service certificate.
-apiVersion: runtime.cluster.x-k8s.io/v1alpha1
+apiVersion: runtime.cluster.x-k8s.io/v1beta2
 kind: ExtensionConfig
 metadata:
   name: talos-in-place-update

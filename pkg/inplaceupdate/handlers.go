@@ -14,7 +14,6 @@ package inplaceupdate
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +70,10 @@ type Handler struct {
 	// newApplier builds the applier that talks to a machine with the talosconfig of its cluster.
 	newApplier func(clusterName string, config *talosconfig.Config) Applier
 
+	// talosEndpoint returns the address to use as a Talos API endpoint, and false if the address
+	// cannot be one. The manager that serves the hooks sets it.
+	talosEndpoint func(address string) (string, bool)
+
 	// manifestsSynced marks the clusters and Kubernetes versions whose bootstrap manifests were
 	// synced, so an idempotent sync is not repeated.
 	manifestsSynced   map[string]bool
@@ -78,13 +81,14 @@ type Handler struct {
 }
 
 // NewHandler builds the in-place update hooks for the machines of the clusters the manager
-// manages. client is the manager's client of the management cluster.
-func NewHandler(client client.Client, log logr.Logger) *Handler {
-	return newHandler(NewKubeMetadataReader(client), log, DefaultRequestTimeout, nil)
+// manages. client is the manager's client of the management cluster, talosEndpoint decides which
+// Machine address the hooks reach a node's Talos API at.
+func NewHandler(client client.Client, log logr.Logger, talosEndpoint func(address string) (string, bool)) *Handler {
+	return newHandler(NewKubeMetadataReader(client), log, DefaultRequestTimeout, nil, talosEndpoint)
 }
 
-// newHandler builds a handler with a given metadata reader and applier factory.
-func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration, applierFor func(clusterName string, config *talosconfig.Config) Applier) *Handler {
+// newHandler builds a handler with a given metadata reader, applier factory and Talos API endpoint rule.
+func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration, applierFor func(clusterName string, config *talosconfig.Config) Applier, talosEndpoint func(address string) (string, bool)) *Handler {
 	if timeout <= 0 {
 		timeout = DefaultRequestTimeout
 	}
@@ -101,6 +105,7 @@ func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration,
 		metadata:        metadata,
 		manifestSyncer:  NewKubeManifestSyncer(log),
 		newApplier:      applierFor,
+		talosEndpoint:   talosEndpoint,
 		manifestsSynced: map[string]bool{},
 	}
 }
@@ -625,56 +630,35 @@ func (h *Handler) clusterTalosConfig(ctx context.Context, namespace, clusterName
 	return config, nil
 }
 
-// machineAddress returns the address the infrastructure provider reported for a machine.
+// machineAddress returns the address of a machine that the handler's endpoint rule accepts as a
+// Talos API endpoint, out of the addresses the infrastructure provider reported.
 func (h *Handler) machineAddress(ctx context.Context, machine clusterv1.Machine) (string, error) {
 	addresses, err := h.metadata.MachineAddresses(ctx, machine.Namespace, machine.Name)
 	if err != nil {
 		return "", err
 	}
 
-	return pickMachineAddress(addresses), nil
+	return pickMachineAddress(addresses, h.talosEndpoint), nil
 }
 
 // pickMachineAddress returns the address a hook reaches the Talos API at: the internal address the
 // infrastructure provider reported, since Talos serves its API on the node's own network.
-func pickMachineAddress(addresses []clusterv1.MachineAddress) string {
+func pickMachineAddress(addresses []clusterv1.MachineAddress, endpoint func(address string) (string, bool)) string {
 	for _, preferred := range []clusterv1.MachineAddressType{clusterv1.MachineInternalIP, clusterv1.MachineInternalDNS} {
 		for _, address := range addresses {
-			if endpoint, ok := TalosEndpoint(address.Address); address.Type == preferred && ok {
-				return endpoint
+			if e, ok := endpoint(address.Address); address.Type == preferred && ok {
+				return e
 			}
 		}
 	}
 
 	for _, address := range addresses {
-		if endpoint, ok := TalosEndpoint(address.Address); ok {
-			return endpoint
+		if e, ok := endpoint(address.Address); ok {
+			return e
 		}
 	}
 
 	return ""
-}
-
-// TalosEndpoint returns the address to use as a Talos API endpoint, and false if the address cannot
-// be one.
-//
-// Link-local addresses are skipped: they are reachable only on the node's own link, and an IPv6
-// link-local address carries a zone that is invalid in the gRPC target the Talos client builds.
-func TalosEndpoint(address string) (string, bool) {
-	if address == "" {
-		return "", false
-	}
-
-	ip, err := netip.ParseAddr(address)
-	if err != nil {
-		return address, true
-	}
-
-	if ip.IsLinkLocalUnicast() {
-		return "", false
-	}
-
-	return ip.WithZone("").String(), true
 }
 
 // renderMachineConfig builds the machine configuration a TalosConfig describes with the bootstrap

@@ -40,6 +40,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
 	"sigs.k8s.io/cluster-api/controllers/external"
+	"sigs.k8s.io/cluster-api/feature"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/certs"
 	"sigs.k8s.io/cluster-api/util/collections"
@@ -109,10 +110,27 @@ type TalosControlPlaneReconciler struct {
 func (r *TalosControlPlaneReconciler) SetupWithManager(mgr ctrl.Manager, options controller.Options) error {
 	r.applyCache = utilcache.NewExpiring()
 	r.classicManager = classicManagerName(mgr.GetConfig().UserAgent)
+
+	if !feature.Gates.Enabled(feature.InPlaceUpdates) {
+		return ctrl.NewControllerManagedBy(mgr).
+			For(&controlplanev1.TalosControlPlane{}).
+			Owns(&clusterv1.Machine{}).
+			Watches(
+				&clusterv1.Cluster{},
+				handler.EnqueueRequestsFromMapFunc(r.ClusterToTalosControlPlane),
+			).
+			// Enqueue the TalosControlPlane when the connection to the workload cluster goes up or down.
+			// Also enqueue it when the health probe keeps failing, so that Available goes Unknown once the grace period expired.
+			WatchesRawSource(r.ClusterCache.GetClusterSource("taloscontrolplane", r.ClusterToTalosControlPlane,
+				clustercache.WatchForProbeFailure(remoteConnectionGracePeriod))).
+			WithOptions(options).
+			Complete(r)
+	}
+
+	// The in-place update path defers a reconcile until the controller's cache has seen an object it
+	// wrote, which needs the controller handle, and records the events of the trigger it starts.
 	r.recorder = mgr.GetEventRecorderFor("taloscontrolplane-controller")
 
-	// Cluster API's controller builder returns the controller handle, which the in-place update path uses
-	// to defer a reconcile until its writes are in the cache.
 	c, err := capicontrollerutil.NewControllerManagedBy(mgr, r.Log).
 		For(&controlplanev1.TalosControlPlane{}).
 		Owns(&clusterv1.Machine{}).
@@ -1502,34 +1520,36 @@ func (r *TalosControlPlaneReconciler) reconcileMachines(ctx context.Context, clu
 		}
 	}
 
-	// Complete the trigger of an in-place update interrupted between writing the
-	// UpdateInProgressAnnotation and marking the UpdateMachine hook pending, before anything else is
-	// rolled out.
-	if machines := controlPlane.MachinesToCompleteTriggerInPlaceUpdate(); len(machines) > 0 {
-		logger.Info("completing the trigger of an in-place update", "machines", machines.Names())
+	if feature.Gates.Enabled(feature.InPlaceUpdates) {
+		// Complete the trigger of an in-place update interrupted between writing the
+		// UpdateInProgressAnnotation and marking the UpdateMachine hook pending, before anything else is
+		// rolled out.
+		if machines := controlPlane.MachinesToCompleteTriggerInPlaceUpdate(); len(machines) > 0 {
+			logger.Info("completing the trigger of an in-place update", "machines", machines.Names())
 
-		for _, machine := range machines {
-			machineUpToDateResult, err := controlPlane.inPlaceUpdateResult(machine)
-			if err != nil {
-				return ctrl.Result{}, errors.Wrapf(err, "failed to compute the in-place update for Machine %s/%s", machine.Namespace, machine.Name)
+			for _, machine := range machines {
+				machineUpToDateResult, err := controlPlane.inPlaceUpdateResult(machine)
+				if err != nil {
+					return ctrl.Result{}, errors.Wrapf(err, "failed to compute the in-place update for Machine %s/%s", machine.Namespace, machine.Name)
+				}
+
+				if err := r.triggerInPlaceUpdate(ctx, controlPlane, machine, machineUpToDateResult); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 
-			if err := r.triggerInPlaceUpdate(ctx, controlPlane, machine, machineUpToDateResult); err != nil {
-				return ctrl.Result{}, err
+			return ctrl.Result{}, nil
+		}
+
+		// Wait for the in-place update of a Machine to finish before rolling out the next one: without the
+		// wait every Machine that is not up to date is triggered in the same reconcile.
+		if machines := controlPlane.MachinesToCompleteInPlaceUpdate(); len(machines) > 0 {
+			for _, machine := range machines {
+				logger.Info("waiting for the in-place update of machine to complete", "machine", machine.Name)
 			}
+
+			return ctrl.Result{}, nil
 		}
-
-		return ctrl.Result{}, nil
-	}
-
-	// Wait for the in-place update of a Machine to finish before rolling out the next one: without the
-	// wait every Machine that is not up to date is triggered in the same reconcile.
-	if machines := controlPlane.MachinesToCompleteInPlaceUpdate(); len(machines) > 0 {
-		for _, machine := range machines {
-			logger.Info("waiting for the in-place update of machine to complete", "machine", machine.Name)
-		}
-
-		return ctrl.Result{}, nil
 	}
 
 	needRollout := controlPlane.MachinesNeedingRollout()
