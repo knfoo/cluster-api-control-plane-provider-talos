@@ -8,6 +8,7 @@ package inplaceupdate
 
 import (
 	"context"
+	"io"
 	"strings"
 
 	"github.com/cosi-project/runtime/pkg/resource"
@@ -16,6 +17,7 @@ import (
 	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/pkg/errors"
 	"github.com/siderolabs/go-kubernetes/kubernetes/manifests"
+	"github.com/siderolabs/talos/pkg/machinery/api/common"
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
@@ -56,6 +58,138 @@ type TalosImage struct {
 	Schematic string
 }
 
+// MachineState reports the Talos image a node runs and the stage of its boot process, which the
+// runtime machine status of a node installing a Talos upgrade names.
+type MachineState struct {
+	Image TalosImage
+	Stage runtime.MachineStage
+}
+
+// Upgrading reports whether the node is in the part of a Talos upgrade in which it must not be
+// upgraded again: installing the new image, rebooting or booting.
+func (s MachineState) Upgrading() bool {
+	return s.Stage == runtime.MachineStageUpgrading || s.Stage == runtime.MachineStageRebooting || s.Stage == runtime.MachineStageBooting
+}
+
+// MachineState reads the Talos image a node runs and the stage of its boot process. A node that
+// does not report a machine status is running one.
+func (a *TalosApplier) MachineState(ctx context.Context, endpoint string) (MachineState, error) {
+	client, err := a.nodeClient(ctx, endpoint)
+	if err != nil {
+		return MachineState{}, err
+	}
+
+	defer client.Close()
+
+	image, err := talosImageOf(ctx, client, endpoint)
+	if err != nil {
+		return MachineState{}, err
+	}
+
+	stage, err := machineStageOf(ctx, client.COSI, endpoint)
+	if err != nil {
+		return MachineState{}, err
+	}
+
+	return MachineState{Image: image, Stage: stage}, nil
+}
+
+// Upgrade installs the Talos image the machine configuration names on the node. The node pulls the
+// image, writes it to its install partition and boots it; the RPC streams the progress of that, and
+// it ends when the node boots the new image.
+func (a *TalosApplier) Upgrade(ctx context.Context, endpoint, image string) error {
+	if image == "" {
+		return errors.New("the machine configuration names no Talos installer")
+	}
+
+	client, err := a.nodeClient(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+
+	defer client.Close()
+
+	stream, err := client.LifecycleClient.Upgrade(talosclient.WithNode(ctx, endpoint), &machineapi.LifecycleServiceUpgradeRequest{
+		Containerd: &common.ContainerdInstance{
+			Driver:    common.ContainerDriver_CONTAINERD,
+			Namespace: common.ContainerdNamespace_NS_CRI,
+		},
+		Source: &machineapi.InstallArtifactsSource{ImageName: image},
+	})
+	if err != nil {
+		return errors.Wrapf(err, "upgrading Talos on node %q", endpoint)
+	}
+
+	for {
+		response, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			// The node stops answering the RPC when it boots the image it installed, which is the
+			// end of a successful upgrade.
+			return nil
+		}
+
+		progress := response.GetProgress()
+		if progress != nil && progress.GetExitCode() != 0 {
+			return errors.Errorf("upgrading Talos on node %q failed with exit code %d: %s", endpoint, progress.GetExitCode(), progress.GetMessage())
+		}
+	}
+
+	return nil
+}
+
+// Reboot boots the node again.
+func (a *TalosApplier) Reboot(ctx context.Context, endpoint string) error {
+	client, err := a.nodeClient(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+
+	defer client.Close()
+
+	if err := client.Reboot(talosclient.WithNode(ctx, endpoint)); err != nil {
+		return errors.Wrapf(err, "rebooting Talos node %q", endpoint)
+	}
+
+	return nil
+}
+
+// nodeClient connects to a single node with the talosconfig of its cluster.
+func (a *TalosApplier) nodeClient(ctx context.Context, endpoint string) (*talosclient.Client, error) {
+	if endpoint == "" {
+		return nil, errors.New("no Talos endpoint for the machine")
+	}
+
+	client, err := talosclient.New(ctx,
+		talosclient.WithDefaultGRPCDialOptions(),
+		talosclient.WithConfig(a.config),
+		talosclient.WithEndpoints(endpoint),
+	)
+	if err != nil {
+		return nil, errors.Wrapf(err, "connecting to Talos node %q", endpoint)
+	}
+
+	return client, nil
+}
+
+// machineStageOf reads the stage of the boot process a node reports. A node without a machine
+// status resource is running.
+func machineStageOf(ctx context.Context, reader state.CoreStateReader, endpoint string) (runtime.MachineStage, error) {
+	status, err := safe.StateGetByID[*runtime.MachineStatus](talosclient.WithNode(ctx, endpoint), reader, runtime.MachineStatusID)
+	if err != nil {
+		if state.IsNotFoundError(err) {
+			return runtime.MachineStageRunning, nil
+		}
+
+		return runtime.MachineStageUnknown, errors.Wrapf(err, "reading the machine status of Talos node %q", endpoint)
+	}
+
+	return status.TypedSpec().Stage, nil
+}
+
 // applyConfigurationRequest builds the Talos API request for a machine configuration. A configuration
 // is applied in place only when Talos accepts it with mode ApplyConfigurationRequest_NO_REBOOT, so
 // every request is a NO_REBOOT request and the DryRun flag distinguishes the check from the apply.
@@ -89,6 +223,12 @@ type Applier interface {
 	// TalosImage reports the Talos version the node runs and the Image Factory schematic of the
 	// image it booted from.
 	TalosImage(ctx context.Context, endpoint string) (TalosImage, error)
+	// MachineState reports the Talos image the node runs and the stage of its boot process.
+	MachineState(ctx context.Context, endpoint string) (MachineState, error)
+	// Upgrade installs the Talos image the node's machine configuration names.
+	Upgrade(ctx context.Context, endpoint, image string) error
+	// Reboot boots the node again.
+	Reboot(ctx context.Context, endpoint string) error
 	// BootstrapManifests returns the bootstrap manifests (kube-proxy, CoreDNS) the node has for
 	// its Kubernetes cluster, as Talos stores them in its COSI state.
 	BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error)
@@ -149,21 +289,19 @@ func (a *TalosApplier) NodeStatus(ctx context.Context, endpoint string) (NodeSta
 // TalosImage reads the Talos version the node runs and the Image Factory schematic its image was
 // built from. A node that was not booted from an Image Factory image has no schematic resource.
 func (a *TalosApplier) TalosImage(ctx context.Context, endpoint string) (TalosImage, error) {
-	if endpoint == "" {
-		return TalosImage{}, errors.New("no Talos endpoint for the machine")
-	}
-
-	client, err := talosclient.New(ctx,
-		talosclient.WithDefaultGRPCDialOptions(),
-		talosclient.WithConfig(a.config),
-		talosclient.WithEndpoints(endpoint),
-	)
+	client, err := a.nodeClient(ctx, endpoint)
 	if err != nil {
-		return TalosImage{}, errors.Wrapf(err, "connecting to Talos node %q", endpoint)
+		return TalosImage{}, err
 	}
 
 	defer client.Close()
 
+	return talosImageOf(ctx, client, endpoint)
+}
+
+// talosImageOf reads the Talos version a node runs and the Image Factory schematic its image was
+// built from.
+func talosImageOf(ctx context.Context, client *talosclient.Client, endpoint string) (TalosImage, error) {
 	response, err := client.Version(talosclient.WithNode(ctx, endpoint))
 	if err != nil {
 		return TalosImage{}, errors.Wrapf(err, "reading the Talos version of node %q", endpoint)

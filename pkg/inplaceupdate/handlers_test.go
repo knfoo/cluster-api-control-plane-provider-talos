@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/gomega"
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
+	machineruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -58,8 +58,8 @@ func fakeTalosConfig(clusterName string, endpoints ...string) []byte {
 	return data
 }
 
-// fakeApplier stands in for a Talos node. It reports a reboot requirement when the
-// configuration touches the machine install image, and it reads the Kubernetes component
+// fakeApplier stands in for a Talos node. It reports a reboot requirement when the machine
+// configuration names an installer the node does not run, and it reads the Kubernetes component
 // images out of the configuration it was given, the way a node reports them through its
 // COSI resources.
 type fakeApplier struct {
@@ -93,6 +93,23 @@ type fakeApplier struct {
 	// imageError makes the fake node fail to report its Talos image, the way a node that does not
 	// answer the Talos API does.
 	imageError error
+	// stage is the stage of the boot process the fake node reports, which the machine status of a
+	// node installing a Talos upgrade names.
+	stage machineruntime.MachineStage
+	// upgrades and reboots record the upgrade and reboot calls the hooks made on the node.
+	upgrades []string
+	reboots  int
+	// installed is the installer the node is writing to its install partition, which it runs only
+	// after it booted again.
+	installed string
+	// upgradeDoesNotReboot stands in for an upgrade that leaves the node running, so the hook has to
+	// reboot it itself.
+	upgradeDoesNotReboot bool
+	// upgradeError stands in for a node that reports the upgrade of its install partition failed.
+	upgradeError error
+	// stateError makes the fake node fail to report its machine state, the way a node that does not
+	// answer the Talos API while it is booting does.
+	stateError error
 }
 
 func newFakeApplier() *fakeApplier {
@@ -116,7 +133,13 @@ func (f *fakeApplier) status(endpoint string, config []byte) ApplyStatus {
 		return ApplyStatus{NoChanges: true, Details: "the node already runs this configuration"}
 	}
 
-	if f.alwaysReboot || strings.Contains(string(config), "install:") {
+	// Talos installs a machine install image it does not run only when the node boots again.
+	reference, err := installerImage(config)
+	if err == nil && reference != "" && !nodeRunsInstaller(f.image, reference) {
+		return ApplyStatus{RebootRequired: true, Details: "the machine configuration requires a reboot"}
+	}
+
+	if f.alwaysReboot {
 		return ApplyStatus{RebootRequired: true, Details: "the machine configuration requires a reboot"}
 	}
 
@@ -139,6 +162,59 @@ func (f *fakeApplier) TalosImage(_ context.Context, _ string) (TalosImage, error
 	}
 
 	return f.image, nil
+}
+
+func (f *fakeApplier) MachineState(_ context.Context, _ string) (MachineState, error) {
+	if f.stateError != nil {
+		return MachineState{}, f.stateError
+	}
+
+	return MachineState{Image: f.image, Stage: f.stage}, nil
+}
+
+// Upgrade stands in for the LifecycleService upgrade of a node: the node writes the image to its
+// install partition and boots it, which is the part of the upgrade the hook has to wait for.
+func (f *fakeApplier) Upgrade(_ context.Context, _ string, image string) error {
+	f.upgrades = append(f.upgrades, image)
+
+	if f.upgradeError != nil {
+		return f.upgradeError
+	}
+
+	f.installed = image
+
+	if f.upgradeDoesNotReboot {
+		f.stage = machineruntime.MachineStageRunning
+
+		return nil
+	}
+
+	f.stage = machineruntime.MachineStageUpgrading
+
+	return nil
+}
+
+func (f *fakeApplier) Reboot(_ context.Context, _ string) error {
+	f.reboots++
+	f.stage = machineruntime.MachineStageRebooting
+
+	return nil
+}
+
+// bootNode lets a test boot the fake node into the image it installed.
+func (f *fakeApplier) bootNode() {
+	if f.installed != "" {
+		f.image = talosImageOfInstaller(f.installed)
+	}
+
+	f.stage = machineruntime.MachineStageRunning
+}
+
+// talosImageOfInstaller is the image a node runs after it installed an installer.
+func talosImageOfInstaller(reference string) TalosImage {
+	parsed := parseInstaller(reference)
+
+	return TalosImage{Version: parsed.Version, Schematic: parsed.Schematic}
 }
 
 // BootstrapManifests stands in for GetBootstrapManifests on a real node: the kube-proxy
@@ -1265,6 +1341,163 @@ func TestUpdateMachineIdempotent(t *testing.T) {
 	g.Expect(applier.applyRuns).To(Equal(1))
 }
 
+// TestUpdateMachineInstallsTheInstallerOfTheMachineConfiguration checks that a machine configuration
+// naming a Talos image the node does not run is applied with mode NO_REBOOT, installed on the node,
+// and reported in progress until the node boots the image it installed.
+func TestUpdateMachineInstallsTheInstallerOfTheMachineConfiguration(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the node has to boot the Talos image it installed")
+	g.Expect(applier.applyRuns).To(Equal(1), "the machine configuration naming the installer is applied without a reboot")
+	g.Expect(applier.upgrades).To(Equal([]string{"factory.talos.dev/installer/aaaaaaaa:v1.14.5"}))
+
+	second := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, second)
+
+	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(second.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(applier.upgrades).To(HaveLen(1), "a node that is already installing its installer is not upgraded again")
+	g.Expect(applier.applyRuns).To(Equal(1))
+
+	applier.bootNode()
+
+	third := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, third)
+
+	g.Expect(third.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(third.RetryAfterSeconds).To(BeZero(), "the node runs the version and the schematic the installer names")
+	g.Expect(applier.upgrades).To(HaveLen(1))
+}
+
+// TestUpdateMachineRebootsANodeTheUpgradeDidNotReboot checks that a node that installed its installer
+// without rebooting itself is rebooted by the hook, and stays in progress while it boots.
+func TestUpdateMachineRebootsANodeTheUpgradeDidNotReboot(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	applier.upgradeDoesNotReboot = true
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("bbbbbbbb", "v1.14.4")),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(applier.upgrades).To(HaveLen(1))
+	g.Expect(applier.reboots).To(Equal(1), "the node boots the image it installed")
+
+	second := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, second)
+
+	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(second.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "a rebooting node is not upgraded again")
+	g.Expect(applier.upgrades).To(HaveLen(1))
+}
+
+// TestUpdateMachineWaitsForANodeThatDoesNotAnswer checks that a node that does not report its Talos
+// state keeps the installer update in progress with RetryAfterSeconds.
+func TestUpdateMachineWaitsForANodeThatDoesNotAnswer(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.stateError = errors.New("connection refused while reading the machine status of 10.0.0.1")
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the update is not decided while the node does not answer")
+	g.Expect(applier.applyRuns).To(BeZero())
+	g.Expect(applier.upgrades).To(BeEmpty())
+}
+
+// TestUpdateMachineFailsForAnInstallerTheNodeCannotUpgradeTo checks that a machine configuration
+// naming an installer the node cannot take in place still fails the update of that machine.
+func TestUpdateMachineFailsForAnInstallerTheNodeCannotUpgradeTo(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.15.0")),
+		},
+	}
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(resp.Message).To(ContainSubstring("the Talos minor version changes"))
+	g.Expect(applier.applyRuns).To(BeZero())
+	g.Expect(applier.upgrades).To(BeEmpty())
+}
+
+// TestUpdateMachineFailsWhenTheNodeReportsTheUpgradeFailed checks that a node that answers the
+// upgrade RPC with a failed exit code is not rebooted and is reported as a failed update.
+func TestUpdateMachineFailsWhenTheNodeReportsTheUpgradeFailed(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	applier.upgradeError = errors.New("installing factory.talos.dev/installer/aaaaaaaa:v1.14.5 failed with exit code 1")
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(resp.Message).To(ContainSubstring("installing the Talos image machine \"control-plane-1\" names"))
+	g.Expect(applier.upgrades).To(HaveLen(1))
+	g.Expect(applier.reboots).To(BeZero())
+}
+
 // TestUpdateMachineFailsWhenRebootRequired checks the extension never applies a
 // configuration the node would need a reboot for.
 func TestUpdateMachineFailsWhenRebootRequired(t *testing.T) {
@@ -1552,9 +1785,9 @@ func TestRebootRequiredReasonOnlyGuardsWhatTalosCannotJudge(t *testing.T) {
 	g.Expect(rebootRequiredReason([]jsonPatchOp{{Op: "add", Path: "/document/VolumeConfig/nvme", Value: map[string]any{}}})).To(BeEmpty(), "a document other than the machine and cluster settings is decided by the DryRun")
 }
 
-// TestPlanInPlaceUpdateNamesTheInstallerDecision checks that a machine configuration whose only
-// change Talos cannot apply without a reboot is its install image, is refused with what the
-// decision about that installer found, and never reaches the DryRun of the node.
+// TestPlanInPlaceUpdateNamesTheInstallerDecision checks that an installer change the node cannot
+// take in place is refused with what the decision about that installer found, and never reaches the
+// DryRun of the node.
 func TestPlanInPlaceUpdateNamesTheInstallerDecision(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1565,18 +1798,18 @@ func TestPlanInPlaceUpdateNamesTheInstallerDecision(t *testing.T) {
 	}{
 		{
 			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
-			desired: installerConfig("bbbbbbbb", "v1.14.4"),
-			reason:  "the Talos installer changes from schematic aaaaaaaa to bbbbbbbb",
-		},
-		{
-			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
-			desired: installerConfig("aaaaaaaa", "v1.14.5"),
-			reason:  "the Talos installer changes from v1.14.4 to v1.14.5",
-		},
-		{
-			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
 			desired: installerConfig("bbbbbbbb", "v1.15.1"),
 			reason:  "the Talos minor version changes",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			desired: installerConfig("aaaaaaaa", "v1.14.3"),
+			reason:  "the Talos installer changes from v1.14.4 to v1.14.3",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			desired: "version: v1alpha1\nmachine:\n  install:\n    image: ghcr.io/siderolabs/talos:v1.14.4\n  network:\n    hostname: control-plane-1\n  files:\n    - path: /var/inplace/first\n      content: original\ncluster:\n  token: bootstrap-token\n",
+			reason:  `the installer "ghcr.io/siderolabs/talos" cannot be compared with the image the node runs`,
 		},
 	} {
 		applier := newFakeApplier()
@@ -1594,6 +1827,65 @@ func TestPlanInPlaceUpdateNamesTheInstallerDecision(t *testing.T) {
 		g.Expect(plan.reason).To(Equal(test.reason), test.desired)
 		g.Expect(plan.ops).To(BeEmpty(), "a change of the machine install image is not patched in place")
 		g.Expect(applier.dryRunRuns).To(BeZero())
+	}
+}
+
+// TestPlanInPlaceUpdatePlansAnInPlaceTalosUpgrade checks that a machine configuration whose only
+// change Talos cannot apply without a reboot is its install image, and that image updates the Talos
+// the node runs without a boot, is planned in place. The configuration the plan hands to the DryRun
+// still names the installer the node runs, so the node answers for every other part of the change.
+func TestPlanInPlaceUpdatePlansAnInPlaceTalosUpgrade(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		node    TalosImage
+		current string
+		desired string
+		keeps   string
+	}{
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: installerConfig("aaaaaaaa", "v1.14.5"),
+			keeps:   "factory.talos.dev/installer/aaaaaaaa:v1.14.4",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: baseConfig,
+			desired: installerConfig("bbbbbbbb", "v1.14.4"),
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: baseConfig,
+			desired: installerConfig("bbbbbbbb", "v1.14.5"),
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4"},
+			current: baseConfig,
+			desired: installerConfig("bbbbbbbb", "v1.14.5"),
+		},
+	} {
+		applier := newFakeApplier()
+		applier.image = test.node
+		handler := fakeHandler(applier, clusterMetadata())
+
+		plan, err := handler.planInPlaceUpdate(context.Background(),
+			talosConfig("talosconfig-1", test.current),
+			talosConfig("talosconfig-1", test.desired),
+			machine("control-plane-1", "v1.33.1"),
+			machine("control-plane-1", "v1.33.1"),
+		)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		g.Expect(plan.reason).To(BeEmpty(), test.desired)
+		g.Expect(plan.ops).NotTo(BeEmpty(), "the installer of the machine configuration is patched in place")
+		g.Expect(applier.dryRunRuns).To(BeZero(), "the plan itself does not ask the node")
+
+		if test.keeps == "" {
+			g.Expect(string(plan.config)).NotTo(ContainSubstring("install:"), "the DryRun runs without the installer the node installs")
+		} else {
+			g.Expect(string(plan.config)).To(ContainSubstring(test.keeps), "the DryRun keeps the installer the node runs")
+		}
 	}
 }
 
@@ -1658,6 +1950,98 @@ func TestCanUpdateMachineDryRunForExtensionDocumentChange(t *testing.T) {
 	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty())
 	g.Expect(applier.dryRunRuns).To(Equal(1), "the DryRun of the node decides a change in an extension document")
+}
+
+// TestCanUpdateMachineInPlaceForATalosInstallerUpgrade checks that a Machine whose only change Talos
+// cannot apply without a reboot is the installer of its machine configuration, and whose node runs a
+// Talos image that installer updates in place, is patched. The node DryRuns the configuration without
+// the installer it is about to install.
+func TestCanUpdateMachineInPlaceForATalosInstallerUpgrade(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		node    TalosImage
+		current string
+		desired string
+		keeps   string
+	}{
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: installerConfig("aaaaaaaa", "v1.14.5"),
+			keeps:   "factory.talos.dev/installer/aaaaaaaa:v1.14.4",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: installerConfig("bbbbbbbb", "v1.14.4"),
+			keeps:   "factory.talos.dev/installer/aaaaaaaa:v1.14.4",
+		},
+	} {
+		applier := newFakeApplier()
+		applier.image = test.node
+		handler := fakeHandler(applier, clusterMetadata())
+
+		resp := &runtimehooksv1.CanUpdateMachineResponse{}
+		handler.CanUpdateMachine(context.Background(),
+			canUpdateRequest(talosConfig("talosconfig-1", test.current), talosConfig("talosconfig-1", test.desired), "talos-image", "v1.33.1", "v1.33.1"),
+			resp,
+		)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.desired)
+		g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty(), "the installer the machine configuration names is patched in place")
+		g.Expect(resp.MachinePatch.Patch).To(BeEmpty())
+		g.Expect(applier.dryRunRuns).To(Equal(1))
+		g.Expect(applier.dryRunConfigs[0]).NotTo(ContainSubstring("v1.14.5"), "the DryRun of the node runs without the installer it installs")
+		g.Expect(applier.dryRunConfigs[0]).To(ContainSubstring(test.keeps), "the DryRun keeps the installer the node runs")
+	}
+}
+
+// TestCanUpdateMachineNoPatchForATalosInstallerRollout checks the installer changes that still roll
+// the Machine out: the installer of another Talos minor version, an older installer, and an installer
+// change together with another field of the machine install.
+func TestCanUpdateMachineNoPatchForATalosInstallerRollout(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		node    TalosImage
+		current string
+		desired string
+		reason  string
+	}{
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: installerConfig("aaaaaaaa", "v1.15.0"),
+			reason:  "the Talos minor version changes",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: installerConfig("aaaaaaaa", "v1.14.3"),
+			reason:  "the Talos installer changes from v1.14.4 to v1.14.3",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: installDiskConfig,
+			reason:  "the machine configuration change at \"/machine/install\" needs a reboot",
+		},
+	} {
+		applier := newFakeApplier()
+		applier.image = test.node
+		handler := fakeHandler(applier, clusterMetadata())
+
+		resp := &runtimehooksv1.CanUpdateMachineResponse{}
+		handler.CanUpdateMachine(context.Background(),
+			canUpdateRequest(talosConfig("talosconfig-1", test.current), talosConfig("talosconfig-1", test.desired), "talos-image", "v1.33.1", "v1.33.1"),
+			resp,
+		)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.reason)
+		g.Expect(resp.BootstrapConfigPatch.Patch).To(BeEmpty(), test.reason)
+		g.Expect(applier.dryRunRuns).To(BeZero(), test.reason)
+	}
 }
 
 // TestCanUpdateMachineNoPatchForClusterIdentity checks the reboot guard still refuses the changes

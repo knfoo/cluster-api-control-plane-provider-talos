@@ -280,6 +280,54 @@ func TestCanUpdateMachineSetRendersAGeneratedTemplate(t *testing.T) {
 	}))
 }
 
+// TestCanUpdateMachineSetInPlaceForATalosInstallerUpgrade checks that a MachineSet whose machine
+// configuration changes only the installer, and whose nodes run a Talos image that installer updates
+// in place, is patched. Every node of the set DryRuns the configuration without the installer it is
+// about to install.
+func TestCanUpdateMachineSetInPlaceForATalosInstallerUpgrade(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		current string
+		desired string
+		keeps   string
+		reason  string
+	}{
+		{current: installerConfig("aaaaaaaa", "v1.14.4"), desired: installerConfig("aaaaaaaa", "v1.14.5"), keeps: "factory.talos.dev/installer/aaaaaaaa:v1.14.4", reason: "the installer of the next patch of the same Talos minor version"},
+		{current: installerConfig("aaaaaaaa", "v1.14.4"), desired: installerConfig("bbbbbbbb", "v1.14.4"), keeps: "factory.talos.dev/installer/aaaaaaaa:v1.14.4", reason: "the Image Factory schematic of the Talos version the nodes run"},
+	} {
+		applier := newFakeApplier()
+		applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+
+		nodes := &machineSetNodes{
+			fakeMetadata: clusterMetadata(),
+			machines: []machineSetNode{
+				{name: "worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+				{name: "worker-2", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.6"}}},
+			},
+		}
+
+		handler := fakeHandler(applier, nodes)
+
+		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+		handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(
+			workerMachineSet("workers", "v1.33.1", "talosconfig-1"),
+			workerMachineSet("workers", "v1.33.1", "talosconfig-2"),
+			talosConfigTemplate("talosconfig-1", test.current),
+			talosConfigTemplate("talosconfig-2", test.desired),
+			infraMachineTemplate("infra-template", "talos-image"),
+		), resp)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.reason)
+		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).NotTo(BeEmpty(), "the installer the machine configuration names is patched in place: %s", test.reason)
+		g.Expect(applier.dryRunRuns).To(Equal(2), "every node of the set answers the DryRun of its machine configuration")
+
+		for _, config := range applier.dryRunConfigs {
+			g.Expect(config).To(ContainSubstring(test.keeps), "the DryRun of a node keeps the installer the node runs: %s", test.reason)
+		}
+	}
+}
+
 // TestCanUpdateMachineSetNoPatchForRolloutChanges checks the changes the extension never
 // patches: a machine configuration Talos can only apply with a reboot, a Talos version
 // change, an infrastructure machine template change, a Kubernetes version jump of more than
@@ -297,6 +345,9 @@ func TestCanUpdateMachineSetNoPatchForRolloutChanges(t *testing.T) {
 		desiredVersion  string
 	}{
 		{name: "a reboot required machine configuration change", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", rebootConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
+		{name: "a Talos installer of the next minor version", currentTemplate: talosConfigTemplate("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")), desiredTemplate: talosConfigTemplate("talosconfig-2", installerConfig("aaaaaaaa", "v1.15.0")), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
+		{name: "a Talos installer older than the one the set runs", currentTemplate: talosConfigTemplate("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")), desiredTemplate: talosConfigTemplate("talosconfig-2", installerConfig("aaaaaaaa", "v1.14.3")), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
+		{name: "a Talos installer together with the install disk", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", installDiskConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "a Talos version change", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplateRaw("talosconfig-2", map[string]any{"talosVersion": "v1.15.0", "data": baseConfig}), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "an infrastructure machine template change", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", baseConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image-2"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "a Kubernetes version jump of two minor versions", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", baseConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.35.0"},
@@ -780,6 +831,24 @@ func (silentApplier) TalosImage(ctx context.Context, _ string) (TalosImage, erro
 	<-ctx.Done()
 
 	return TalosImage{}, errors.New("the node did not answer")
+}
+
+func (silentApplier) MachineState(ctx context.Context, _ string) (MachineState, error) {
+	<-ctx.Done()
+
+	return MachineState{}, errors.New("the node did not answer")
+}
+
+func (silentApplier) Upgrade(ctx context.Context, _ string, _ string) error {
+	<-ctx.Done()
+
+	return errors.New("the node did not answer")
+}
+
+func (silentApplier) Reboot(ctx context.Context, _ string) error {
+	<-ctx.Done()
+
+	return errors.New("the node did not answer")
 }
 
 func (silentApplier) BootstrapManifests(ctx context.Context, _ string) ([]*unstructured.Unstructured, error) {

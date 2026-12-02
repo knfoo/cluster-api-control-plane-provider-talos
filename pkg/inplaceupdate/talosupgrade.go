@@ -13,6 +13,7 @@ import (
 	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/version"
+	"sigs.k8s.io/yaml"
 )
 
 // installerImageConfigPath is the machine configuration key naming the installer.
@@ -180,4 +181,57 @@ func installerOnly(ops []jsonPatchOp) bool {
 	}
 
 	return changedImage
+}
+
+// nodeRunsInstaller is true when the image a node runs is the installer a machine configuration
+// names: the same Talos version, and for an Image Factory installer the same schematic.
+func nodeRunsInstaller(node TalosImage, reference string) bool {
+	desired := parseInstaller(reference)
+
+	return desired.Version != "" && desired.Version == node.Version && desired.Schematic == node.Schematic
+}
+
+// withInstaller is a machine configuration whose machine install image is the one the node runs,
+// so a DryRun judges the parts of a change Talos applies live without the installer the node is
+// about to install. An empty reference removes a machine install block that carries nothing but the
+// image.
+func withInstaller(config []byte, reference string) ([]byte, error) {
+	docs, err := documents(config)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, doc := range docs {
+		install, found, err := unstructured.NestedMap(doc, "machine", "install")
+		if err != nil {
+			return nil, errors.Wrapf(err, "reading the machine install of a machine configuration document")
+		}
+
+		if !found || len(install) > 1 {
+			continue
+		}
+
+		if reference == "" {
+			unstructured.RemoveNestedField(doc, "machine", "install")
+
+			continue
+		}
+
+		if err := unstructured.SetNestedField(doc, reference, "machine", "install", "image"); err != nil {
+			return nil, errors.Wrapf(err, "setting the machine install image of a machine configuration document")
+		}
+	}
+
+	chunks := make([]string, 0, len(docs))
+
+	for _, doc := range docs {
+		data, err := yaml.Marshal(doc)
+		if err != nil {
+			return nil, errors.Wrap(err, "encoding a machine configuration document with the installer the node runs")
+		}
+
+		chunks = append(chunks, string(data))
+	}
+
+	return []byte(strings.Join(chunks, "---\n")), nil
 }

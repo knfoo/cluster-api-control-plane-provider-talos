@@ -239,7 +239,9 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 // UpdateMachine applies the machine configuration with mode NO_REBOOT. It is idempotent: a call
 // on a node that already has the configuration reports the update as completed. A node running
 // Kubernetes components is upgraded one component at a time and the update completes only when all
-// of them are at the Machine's version.
+// of them are at the Machine's version. When the machine configuration names a Talos installer the
+// node does not run, the node installs it and boots it; the update stays in progress until the node
+// runs that image.
 func (h *Handler) UpdateMachine(ctx context.Context, req *runtimehooksv1.UpdateMachineRequest, resp *runtimehooksv1.UpdateMachineResponse) {
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
@@ -299,12 +301,63 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		}
 	}
 
-	dryRun, err := applier.DryRun(ctx, endpoint, config)
+	// The machine configuration names the Talos image the node installs. CanUpdateMachine accepted the
+	// change because it is an in-place Talos upgrade, so the node applies the configuration, installs
+	// the image it names and boots it. The hook reads the state of the node rather than anything it
+	// remembered from an earlier call.
+	installer, err := installerImage(config)
 	if err != nil {
 		return err
 	}
 
-	if dryRun.NoChanges && (!staged || componentsAtTarget(status, target)) {
+	// upgrading is true while the node has to install the installer its machine configuration names.
+	upgrading := false
+
+	if installer != "" {
+		state, err := applier.MachineState(ctx, endpoint)
+		if err != nil {
+			h.log.Info("the Talos state of the machine cannot be read, so its installer update stays in progress", "machine", machine, "endpoint", endpoint, "error", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+
+			return nil
+		}
+
+		decision := decideUpgrade(state.Image, parseInstaller(installer))
+
+		if !decision.InPlace && !nodeRunsInstaller(state.Image, installer) {
+			return errors.Errorf("Talos needs a reboot to apply the installer of machine %q: %s", machine, decision.Reason)
+		}
+
+		if decision.InPlace {
+			if state.Upgrading() {
+				h.log.Info("the machine is installing the Talos installer of its machine configuration", "machine", machine, "endpoint", endpoint, "stage", state.Stage, "retryAfterSeconds", DefaultRetryAfterSeconds)
+				resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+				resp.Message = fmt.Sprintf("machine %q is installing the Talos installer of its machine configuration", machine)
+
+				return nil
+			}
+
+			upgrading = true
+		}
+	}
+
+	// The installer the node installs is not a change Talos applies live, so while the node still runs
+	// the old image the DryRun decides the configuration without it.
+	dryRunConfig := config
+
+	if upgrading {
+		dryRunConfig, err = withInstaller(config, "")
+		if err != nil {
+			return err
+		}
+	}
+
+	dryRun, err := applier.DryRun(ctx, endpoint, dryRunConfig)
+	if err != nil {
+		return err
+	}
+
+	if dryRun.NoChanges && (!staged || componentsAtTarget(status, target)) && !upgrading {
 		// The kube-proxy DaemonSet and the CoreDNS deployment live in the workload cluster, so a
 		// control-plane Machine is finished only after the bootstrap manifests of the new version
 		// are synced to it.
@@ -335,12 +388,39 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		return err
 	}
 
+	if upgrading {
+		if err := applier.Upgrade(ctx, endpoint, installer); err != nil {
+			return errors.Wrapf(err, "installing the Talos image machine %q names", machine)
+		}
+
+		// The upgrade RPC reboots the node itself. When it does not, the node has to boot the image it
+		// installed.
+		state, err := applier.MachineState(ctx, endpoint)
+		if err != nil {
+			h.log.Info("the machine does not answer after the Talos upgrade it started", "machine", machine, "endpoint", endpoint, "error", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+			resp.Message = fmt.Sprintf("machine %q is booting the Talos installer of its machine configuration", machine)
+
+			return nil
+		}
+
+		if !state.Upgrading() {
+			if err := applier.Reboot(ctx, endpoint); err != nil {
+				return errors.Wrapf(err, "rebooting machine %q after the Talos upgrade", machine)
+			}
+		}
+	}
+
 	resp.RetryAfterSeconds = DefaultRetryAfterSeconds
 
 	if staged {
 		h.log.Info("machine configuration applied in place", "machine", machine, "endpoint", endpoint, "component", firstComponentNotAtTarget(status, target))
 	} else {
 		h.log.Info("machine configuration applied in place", "machine", machine, "endpoint", endpoint)
+	}
+
+	if upgrading {
+		h.log.Info("the Talos upgrade of the machine was started", "machine", machine, "endpoint", endpoint, "installer", installer)
 	}
 
 	return nil
@@ -524,7 +604,9 @@ type inPlacePlan struct {
 	// ops is the machine configuration diff between the current and the desired object.
 	ops []jsonPatchOp
 
-	// config is the rendered desired machine configuration the node has to accept.
+	// config is the rendered desired machine configuration the node has to accept. For an in-place
+	// Talos upgrade it names the installer the node already runs, because the installer the node
+	// installs is not a change the DryRun of the node decides.
 	config []byte
 
 	// reason is why the Machine or MachineSet has to roll out; "" means a node can apply the change
@@ -590,7 +672,26 @@ func (h *Handler) planInPlaceUpdate(
 			return inPlacePlan{reason: reason}, nil
 		}
 
-		return inPlacePlan{reason: decision.Reason}, nil
+		if !decision.InPlace {
+			return inPlacePlan{reason: decision.Reason}, nil
+		}
+
+		// The node installs the Talos image its machine configuration names without booting again, so
+		// the DryRun that decides the change is run without the installer: it answers for every other
+		// part of the configuration.
+		currentInstaller, err := installerImage(currentConfig)
+		if err != nil {
+			return inPlacePlan{}, err
+		}
+
+		config, err := withInstaller(desiredConfig, currentInstaller)
+		if err != nil {
+			return inPlacePlan{}, err
+		}
+
+		h.log.Info("the machine installs the Talos installer of its machine configuration in place", "machine", desiredMachine.Name, "reason", decision.Reason)
+
+		return inPlacePlan{ops: ops, config: config, versionChange: currentVersion != desiredVersion}, nil
 	}
 
 	if len(ops) == 0 && currentVersion == desiredVersion {
