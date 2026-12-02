@@ -776,6 +776,12 @@ func (silentApplier) NodeStatus(ctx context.Context, _ string) (NodeStatus, erro
 	return NodeStatus{}, errors.New("the node did not answer")
 }
 
+func (silentApplier) TalosImage(ctx context.Context, _ string) (TalosImage, error) {
+	<-ctx.Done()
+
+	return TalosImage{}, errors.New("the node did not answer")
+}
+
 func (silentApplier) BootstrapManifests(ctx context.Context, _ string) ([]*unstructured.Unstructured, error) {
 	<-ctx.Done()
 

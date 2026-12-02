@@ -20,6 +20,7 @@ import (
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
 	"github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	"github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -46,6 +47,13 @@ func (s NodeStatus) hasKubernetes() bool {
 // neither control-plane component configurations nor etcd.
 func (s NodeStatus) hasControlPlane() bool {
 	return s.APIServer != "" || s.ControllerManager != "" || s.Scheduler != "" || len(s.Etcd) > 0
+}
+
+// TalosImage reports the Talos version a node runs and the Image Factory schematic the image it
+// booted from. An empty Schematic means the node was not booted from an Image Factory image.
+type TalosImage struct {
+	Version   string
+	Schematic string
 }
 
 // applyConfigurationRequest builds the Talos API request for a machine configuration. A configuration
@@ -78,6 +86,9 @@ type Applier interface {
 	Apply(ctx context.Context, endpoint string, config []byte) error
 	// NodeStatus reports the Kubernetes components the node runs.
 	NodeStatus(ctx context.Context, endpoint string) (NodeStatus, error)
+	// TalosImage reports the Talos version the node runs and the Image Factory schematic of the
+	// image it booted from.
+	TalosImage(ctx context.Context, endpoint string) (TalosImage, error)
 	// BootstrapManifests returns the bootstrap manifests (kube-proxy, CoreDNS) the node has for
 	// its Kubernetes cluster, as Talos stores them in its COSI state.
 	BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error)
@@ -133,6 +144,47 @@ func (a *TalosApplier) NodeStatus(ctx context.Context, endpoint string) (NodeSta
 	defer client.Close()
 
 	return nodeStatusOf(ctx, client.COSI, endpoint)
+}
+
+// TalosImage reads the Talos version the node runs and the Image Factory schematic its image was
+// built from. A node that was not booted from an Image Factory image has no schematic resource.
+func (a *TalosApplier) TalosImage(ctx context.Context, endpoint string) (TalosImage, error) {
+	if endpoint == "" {
+		return TalosImage{}, errors.New("no Talos endpoint for the machine")
+	}
+
+	client, err := talosclient.New(ctx,
+		talosclient.WithDefaultGRPCDialOptions(),
+		talosclient.WithConfig(a.config),
+		talosclient.WithEndpoints(endpoint),
+	)
+	if err != nil {
+		return TalosImage{}, errors.Wrapf(err, "connecting to Talos node %q", endpoint)
+	}
+
+	defer client.Close()
+
+	response, err := client.Version(talosclient.WithNode(ctx, endpoint))
+	if err != nil {
+		return TalosImage{}, errors.Wrapf(err, "reading the Talos version of node %q", endpoint)
+	}
+
+	image := TalosImage{}
+
+	for _, message := range response.GetMessages() {
+		if version := message.GetVersion(); version != nil {
+			image.Version = version.GetTag()
+		}
+	}
+
+	schematic, err := imageFactorySchematicOf(ctx, client.COSI, endpoint)
+	if err != nil {
+		return TalosImage{}, err
+	}
+
+	image.Schematic = schematic
+
+	return image, nil
 }
 
 // BootstrapManifests reads the bootstrap manifests Talos keeps for the Kubernetes cluster: the
@@ -210,6 +262,22 @@ func nodeStatusOf(ctx context.Context, reader state.CoreStateReader, endpoint st
 	}
 
 	return status, nil
+}
+
+// imageFactorySchematicOf reads the Image Factory schematic a node was booted from. The resource
+// is absent on a node that booted from an image Image Factory did not build, which is not an
+// error: the node has no schematic.
+func imageFactorySchematicOf(ctx context.Context, reader state.CoreStateReader, endpoint string) (string, error) {
+	schematic, err := safe.StateGetByID[*runtime.ImageFactorySchematic](talosclient.WithNode(ctx, endpoint), reader, runtime.ImageFactorySchematicID)
+	if err != nil {
+		if state.IsNotFoundError(err) {
+			return "", nil
+		}
+
+		return "", errors.Wrapf(err, "reading the Image Factory schematic of Talos node %q", endpoint)
+	}
+
+	return schematic.TypedSpec().SchematicID, nil
 }
 
 // componentConfig reads the COSI resource holding the configuration of one control-plane component

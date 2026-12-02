@@ -88,6 +88,11 @@ type fakeApplier struct {
 	// manifests, so a test can watch the order in which a sync applies the manifests. An
 	// empty coreDNS means the node renders no CoreDNS manifest.
 	coreDNS string
+	// image is the Talos version and the Image Factory schematic the fake node reports running.
+	image TalosImage
+	// imageError makes the fake node fail to report its Talos image, the way a node that does not
+	// answer the Talos API does.
+	imageError error
 }
 
 func newFakeApplier() *fakeApplier {
@@ -126,6 +131,14 @@ func (f *fakeApplier) NodeStatus(_ context.Context, endpoint string) (NodeStatus
 	}
 
 	return f.node, nil
+}
+
+func (f *fakeApplier) TalosImage(_ context.Context, _ string) (TalosImage, error) {
+	if f.imageError != nil {
+		return TalosImage{}, f.imageError
+	}
+
+	return f.image, nil
 }
 
 // BootstrapManifests stands in for GetBootstrapManifests on a real node: the kube-proxy
@@ -355,6 +368,37 @@ machine:
       content: original
 cluster:
   token: new-bootstrap-token
+`
+
+// installerConfig is baseConfig with an Image Factory installer as the machine install image.
+func installerConfig(schematic, version string) string {
+	return `version: v1alpha1
+machine:
+  install:
+    image: factory.talos.dev/installer/` + schematic + `:` + version + `
+  network:
+    hostname: control-plane-1
+  files:
+    - path: /var/inplace/first
+      content: original
+cluster:
+  token: bootstrap-token
+`
+}
+
+// installDiskConfig changes the machine install image and the disk Talos installs it to.
+const installDiskConfig = `version: v1alpha1
+machine:
+  install:
+    image: factory.talos.dev/installer/aaaaaaaa:v1.14.4
+    disk: /dev/sda
+  network:
+    hostname: control-plane-1
+  files:
+    - path: /var/inplace/first
+      content: original
+cluster:
+  token: bootstrap-token
 `
 
 func talosConfigRaw(name string, spec map[string]any) runtime.RawExtension {
@@ -1506,6 +1550,94 @@ func TestRebootRequiredReasonOnlyGuardsWhatTalosCannotJudge(t *testing.T) {
 	}
 
 	g.Expect(rebootRequiredReason([]jsonPatchOp{{Op: "add", Path: "/document/VolumeConfig/nvme", Value: map[string]any{}}})).To(BeEmpty(), "a document other than the machine and cluster settings is decided by the DryRun")
+}
+
+// TestPlanInPlaceUpdateNamesTheInstallerDecision checks that a machine configuration whose only
+// change Talos cannot apply without a reboot is its install image, is refused with what the
+// decision about that installer found, and never reaches the DryRun of the node.
+func TestPlanInPlaceUpdateNamesTheInstallerDecision(t *testing.T) {
+	g := NewWithT(t)
+
+	for _, test := range []struct {
+		node    TalosImage
+		desired string
+		reason  string
+	}{
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			desired: installerConfig("bbbbbbbb", "v1.14.4"),
+			reason:  "the Talos installer changes from schematic aaaaaaaa to bbbbbbbb",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			desired: installerConfig("aaaaaaaa", "v1.14.5"),
+			reason:  "the Talos installer changes from v1.14.4 to v1.14.5",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			desired: installerConfig("bbbbbbbb", "v1.15.1"),
+			reason:  "the Talos minor version changes",
+		},
+	} {
+		applier := newFakeApplier()
+		applier.image = test.node
+		handler := fakeHandler(applier, clusterMetadata())
+
+		plan, err := handler.planInPlaceUpdate(context.Background(),
+			talosConfig("talosconfig-1", baseConfig),
+			talosConfig("talosconfig-1", test.desired),
+			machine("control-plane-1", "v1.33.1"),
+			machine("control-plane-1", "v1.33.1"),
+		)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		g.Expect(plan.reason).To(Equal(test.reason), test.desired)
+		g.Expect(plan.ops).To(BeEmpty(), "a change of the machine install image is not patched in place")
+		g.Expect(applier.dryRunRuns).To(BeZero())
+	}
+}
+
+// TestPlanInPlaceUpdateRefusesAnotherInstallChange checks that a change of a machine install field
+// other than the installer image is refused with the reboot reason, without asking the node for its
+// Talos image.
+func TestPlanInPlaceUpdateRefusesAnotherInstallChange(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	plan, err := handler.planInPlaceUpdate(context.Background(),
+		talosConfig("talosconfig-1", baseConfig),
+		talosConfig("talosconfig-1", installDiskConfig),
+		machine("control-plane-1", "v1.33.1"),
+		machine("control-plane-1", "v1.33.1"),
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	g.Expect(plan.reason).To(ContainSubstring("needs a reboot"))
+	g.Expect(plan.reason).NotTo(ContainSubstring("installer"))
+	g.Expect(applier.dryRunRuns).To(BeZero())
+}
+
+// TestPlanInPlaceUpdateKeepsTheRebootReasonForANodeThatDoesNotAnswer checks that a node that
+// cannot report its Talos image is still refused, with the reboot reason the guard gives.
+func TestPlanInPlaceUpdateKeepsTheRebootReasonForANodeThatDoesNotAnswer(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.imageError = errors.New("connection refused while reading the Talos version of 10.0.0.1")
+	handler := fakeHandler(applier, clusterMetadata())
+
+	plan, err := handler.planInPlaceUpdate(context.Background(),
+		talosConfig("talosconfig-1", baseConfig),
+		talosConfig("talosconfig-1", installerConfig("bbbbbbbb", "v1.14.4")),
+		machine("control-plane-1", "v1.33.1"),
+		machine("control-plane-1", "v1.33.1"),
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	g.Expect(plan.reason).To(ContainSubstring("needs a reboot"))
 }
 
 // TestCanUpdateMachineDryRunForExtensionDocumentChange checks that a change to a machine

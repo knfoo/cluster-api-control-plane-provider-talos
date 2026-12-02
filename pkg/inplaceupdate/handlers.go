@@ -497,6 +497,28 @@ func rebootRequiredReason(ops []jsonPatchOp) string {
 	return ""
 }
 
+// installerUpgrade decides what the change of the installer of the desired machine configuration
+// means for the machine: the installer the configuration names is compared with the Talos version
+// and the Image Factory schematic the node of the machine reports.
+func (h *Handler) installerUpgrade(ctx context.Context, config []byte, machine clusterv1.Machine) (upgrade, error) {
+	reference, err := installerImage(config)
+	if err != nil {
+		return upgrade{}, err
+	}
+
+	endpoint, applier, err := h.node(ctx, machine)
+	if err != nil {
+		return upgrade{}, err
+	}
+
+	node, err := applier.TalosImage(ctx, endpoint)
+	if err != nil {
+		return upgrade{}, err
+	}
+
+	return decideUpgrade(node, parseInstaller(reference)), nil
+}
+
 // inPlacePlan is what the pipeline the CanUpdate hooks share computes for a request.
 type inPlacePlan struct {
 	// ops is the machine configuration diff between the current and the desired object.
@@ -557,7 +579,18 @@ func (h *Handler) planInPlaceUpdate(
 	}
 
 	if reason := rebootRequiredReason(ops); reason != "" {
-		return inPlacePlan{reason: reason}, nil
+		if !installerOnly(ops) {
+			return inPlacePlan{reason: reason}, nil
+		}
+
+		decision, err := h.installerUpgrade(ctx, desiredConfig, desiredMachine)
+		if err != nil {
+			h.log.Info("the Talos image of the machine cannot be read, so its installer change is not decided", "machine", desiredMachine.Name, "error", err.Error())
+
+			return inPlacePlan{reason: reason}, nil
+		}
+
+		return inPlacePlan{reason: decision.Reason}, nil
 	}
 
 	if len(ops) == 0 && currentVersion == desiredVersion {

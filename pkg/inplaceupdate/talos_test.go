@@ -14,6 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/pkg/errors"
 	"github.com/siderolabs/talos/pkg/machinery/resources/k8s"
+	"github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	grpcstatus "google.golang.org/grpc/status"
@@ -197,6 +198,57 @@ func TestNodeStatusRequiresAnEndpoint(t *testing.T) {
 
 	_, err := NewTalosApplier(nil).NodeStatus(context.Background(), "")
 	g.Expect(err).NotTo(BeNil())
+}
+
+// TestTalosImageRequiresAnEndpoint checks that the Talos image of a machine is not read from an
+// empty address.
+func TestTalosImageRequiresAnEndpoint(t *testing.T) {
+	g := NewWithT(t)
+
+	image, err := NewTalosApplier(nil).TalosImage(context.Background(), "")
+	g.Expect(err).NotTo(BeNil())
+	g.Expect(image).To(Equal(TalosImage{}))
+}
+
+// A node the applier cannot reach is an error for the Talos image read as well, so a hook never
+// decides an installer change from an empty version.
+func TestTalosImageOfAnUnreachableNodeIsAnError(t *testing.T) {
+	g := NewWithT(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultRequestTimeout)
+	defer cancel()
+
+	image, err := NewTalosApplier(nil).TalosImage(ctx, "127.0.0.1:30000")
+	g.Expect(err).NotTo(BeNil())
+	g.Expect(err.Error()).To(ContainSubstring("127.0.0.1:30000"))
+	g.Expect(image).To(Equal(TalosImage{}))
+}
+
+// TestImageFactorySchematicOfANode reads the Image Factory schematic a node reports, and finds
+// none on a node that has no such resource.
+func TestImageFactorySchematicOfANode(t *testing.T) {
+	g := NewWithT(t)
+
+	schematic := runtime.NewImageFactorySchematic(runtime.NamespaceName, runtime.ImageFactorySchematicID)
+	schematic.TypedSpec().SchematicID = "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba"
+	schematic.TypedSpec().Flavor = "talos"
+	schematic.TypedSpec().APIURL = "https://factory.talos.dev"
+
+	node := newNodeState(schematic)
+
+	id, err := imageFactorySchematicOf(context.Background(), state.CoreStateReader(node), "10.67.244.22")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(id).To(Equal("376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba"))
+	g.Expect(node.reads).NotTo(BeEmpty())
+
+	for _, read := range node.reads {
+		g.Expect(read.node).To(ContainElement("10.67.244.22"))
+		g.Expect(read.nodes).To(BeEmpty())
+	}
+
+	id, err = imageFactorySchematicOf(context.Background(), state.CoreStateReader(newNodeState()), "10.67.244.22")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(id).To(BeEmpty(), "a node that was not booted from an Image Factory image has no schematic")
 }
 
 // TestApplyStatusOfATalosImmediateModeRefusal checks that Talos before v1.14 answers a request with mode
