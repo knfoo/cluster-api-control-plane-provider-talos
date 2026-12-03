@@ -94,9 +94,9 @@ func (a *TalosApplier) MachineState(ctx context.Context, endpoint string) (Machi
 	return MachineState{Image: image, Stage: stage}, nil
 }
 
-// Upgrade installs the Talos image the machine configuration names on the node. The node pulls the
-// image, writes it to its install partition and boots it; the RPC streams the progress of that, and
-// it ends when the node boots the new image.
+// Upgrade installs the Talos image the machine configuration names on the node: the node pulls the
+// installer into the containerd instance it installs from, writes it to its install partition, and
+// the install RPC does not boot it, so the hook reboots the node once the install ended.
 func (a *TalosApplier) Upgrade(ctx context.Context, endpoint, image string) error {
 	if image == "" {
 		return errors.New("the machine configuration names no Talos installer")
@@ -109,36 +109,103 @@ func (a *TalosApplier) Upgrade(ctx context.Context, endpoint, image string) erro
 
 	defer client.Close()
 
-	stream, err := client.LifecycleClient.Upgrade(talosclient.WithNode(ctx, endpoint), &machineapi.LifecycleServiceUpgradeRequest{
-		Containerd: &common.ContainerdInstance{
-			Driver:    common.ContainerDriver_CONTAINERD,
-			Namespace: common.ContainerdNamespace_NS_CRI,
-		},
-		Source: &machineapi.InstallArtifactsSource{ImageName: image},
-	})
+	pull, err := client.ImageClient.Pull(talosclient.WithNode(ctx, endpoint), installerPullRequest(image))
 	if err != nil {
-		return errors.Wrapf(err, "upgrading Talos on node %q", endpoint)
+		return errors.Wrapf(err, "pulling the Talos installer %q on node %q", image, endpoint)
 	}
+
+	source, err := pulledImage(pull, endpoint, image)
+	if err != nil {
+		return err
+	}
+
+	upgrade, err := client.LifecycleClient.Upgrade(talosclient.WithNode(ctx, endpoint), installerUpgradeRequest(source))
+	if err != nil {
+		return errors.Wrapf(err, "installing the Talos image %q on node %q", source, endpoint)
+	}
+
+	return installFinished(upgrade, endpoint, source)
+}
+
+// installerContainerdInstance returns the containerd instance of a Talos node an installer is pulled
+// into and installed from: the system namespace of the node's own containerd, not the namespace of
+// the Kubernetes containers.
+func installerContainerdInstance() *common.ContainerdInstance {
+	return &common.ContainerdInstance{
+		Driver:    common.ContainerDriver_CRI,
+		Namespace: common.ContainerdNamespace_NS_SYSTEM,
+	}
+}
+
+// installerPullRequest asks a node to pull a Talos installer into its system containerd instance.
+func installerPullRequest(image string) *machineapi.ImageServicePullRequest {
+	return &machineapi.ImageServicePullRequest{
+		Containerd: installerContainerdInstance(),
+		ImageRef:   image,
+	}
+}
+
+// installerUpgradeRequest asks a node to install an installer it pulled into its system containerd
+// instance.
+func installerUpgradeRequest(image string) *machineapi.LifecycleServiceUpgradeRequest {
+	return &machineapi.LifecycleServiceUpgradeRequest{
+		Containerd: installerContainerdInstance(),
+		Source:     &machineapi.InstallArtifactsSource{ImageName: image},
+	}
+}
+
+type pullStream interface {
+	Recv() (*machineapi.ImageServicePullResponse, error)
+}
+
+type installStream interface {
+	Recv() (*machineapi.LifecycleServiceUpgradeResponse, error)
+}
+
+// pulledImage returns the name the node pulled the installer under, which the install of that
+// installer reads. A pull that ends without a name is an error, because the node then has no
+// installer to install.
+func pulledImage(stream pullStream, endpoint, image string) (string, error) {
+	pulled := ""
 
 	for {
 		response, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			break
+			if pulled == "" {
+				return "", errors.Errorf("pulling the Talos installer %q on node %q returned no image name", image, endpoint)
+			}
+
+			return pulled, nil
 		}
 
 		if err != nil {
-			// The node stops answering the RPC when it boots the image it installed, which is the
-			// end of a successful upgrade.
+			return "", errors.Wrapf(err, "pulling the Talos installer %q on node %q", image, endpoint)
+		}
+
+		if name := response.GetName(); name != "" {
+			pulled = name
+		}
+	}
+}
+
+// installFinished reads the install progress until the RPC ends. A failed exit code or any other
+// error means the node did not install the image, which the hook may not treat as done.
+func installFinished(stream installStream, endpoint, image string) error {
+	for {
+		response, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
 			return nil
+		}
+
+		if err != nil {
+			return errors.Wrapf(err, "installing the Talos image %q on node %q", image, endpoint)
 		}
 
 		progress := response.GetProgress()
 		if progress != nil && progress.GetExitCode() != 0 {
-			return errors.Errorf("upgrading Talos on node %q failed with exit code %d: %s", endpoint, progress.GetExitCode(), progress.GetMessage())
+			return errors.Errorf("installing the Talos image %q on node %q failed with exit code %d: %s", image, endpoint, progress.GetExitCode(), progress.GetMessage())
 		}
 	}
-
-	return nil
 }
 
 // Reboot boots the node again.

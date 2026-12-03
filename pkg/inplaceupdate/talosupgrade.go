@@ -169,10 +169,9 @@ func installerOnly(ops []jsonPatchOp) bool {
 			}
 
 			// configDiff reports a machine install block the configuration did not have as one
-			// operation on machine/install: it is an installer change only when the block carries
-			// nothing besides the image.
+			// operation on machine/install.
 			install, ok := op.Value.(map[string]any)
-			if !ok || len(install) != 1 || install["image"] == nil {
+			if !ok || !installerOnlyBlock(install) {
 				return false
 			}
 
@@ -181,6 +180,25 @@ func installerOnly(ops []jsonPatchOp) bool {
 	}
 
 	return changedImage
+}
+
+// installerOnlyBlock is true when a machine install block changes nothing but its image. Talos
+// writes the optional settings of the install block that are left empty as null, so a key with no
+// value is not a setting the node has to boot again for.
+func installerOnlyBlock(install map[string]any) bool {
+	if install["image"] == nil {
+		return false
+	}
+
+	for key, value := range install {
+		if key == "image" || value == nil {
+			continue
+		}
+
+		return false
+	}
+
+	return true
 }
 
 // nodeRunsInstaller is true when the image a node runs is the installer a machine configuration
@@ -193,7 +211,7 @@ func nodeRunsInstaller(node TalosImage, reference string) bool {
 
 // withInstaller is a machine configuration whose machine install image is the one the node runs,
 // so a DryRun judges the parts of a change Talos applies live without the installer the node is
-// about to install. An empty reference removes a machine install block that carries nothing but the
+// about to install. An empty reference removes a machine install block that changes nothing but the
 // image.
 func withInstaller(config []byte, reference string) ([]byte, error) {
 	docs, err := documents(config)
@@ -207,7 +225,7 @@ func withInstaller(config []byte, reference string) ([]byte, error) {
 			return nil, errors.Wrapf(err, "reading the machine install of a machine configuration document")
 		}
 
-		if !found || len(install) > 1 {
+		if !found || !installerOnlyBlock(install) {
 			continue
 		}
 

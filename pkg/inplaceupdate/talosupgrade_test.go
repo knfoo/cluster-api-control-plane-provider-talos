@@ -167,5 +167,37 @@ func TestInstallerOnly(t *testing.T) {
 		{Op: "replace", Path: "/cluster/token", Value: "new-token"},
 	})).To(BeFalse(), "the cluster token changes as well")
 
+	g.Expect(installerOnly([]jsonPatchOp{
+		{Op: "add", Path: "/machine/install", Value: map[string]any{
+			"image": "factory.talos.dev/nocloud-installer/aaaaaaaa:v1.14.7",
+			"wipe":  nil,
+		}},
+	})).To(BeTrue(), "Talos writes the optional settings of the install block that are empty as null")
+
+	g.Expect(installerOnly([]jsonPatchOp{
+		{Op: "add", Path: "/machine/install", Value: map[string]any{
+			"image": "factory.talos.dev/nocloud-installer/aaaaaaaa:v1.14.7",
+			"wipe":  true,
+		}},
+	})).To(BeFalse(), "the install block wipes the machine as well")
+
+	g.Expect(installerOnly([]jsonPatchOp{
+		{Op: "add", Path: "/machine/install", Value: map[string]any{"wipe": nil}},
+	})).To(BeFalse(), "the install block names no installer")
+
 	g.Expect(installerOnly([]jsonPatchOp{{Op: "replace", Path: "/machine/network/hostname", Value: "control-plane-2"}})).To(BeFalse())
+}
+
+// TestWithInstallerOfAGeneratedInstallBlock checks that withInstaller swaps the image of an install
+// block Talos rendered with null optional settings.
+func TestWithInstallerOfAGeneratedInstallBlock(t *testing.T) {
+	g := NewWithT(t)
+
+	config := []byte("version: v1alpha1\nmachine:\n  install:\n    image: factory.talos.dev/nocloud-installer/aaaaaaaa:v1.14.7\n    wipe: null\n")
+
+	out, err := withInstaller(config, "factory.talos.dev/nocloud-installer/aaaaaaaa:v1.14.5")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(string(out)).To(ContainSubstring("v1.14.5"))
+	g.Expect(string(out)).NotTo(ContainSubstring("v1.14.7"))
+	g.Expect(string(out)).To(ContainSubstring("wipe: null"))
 }

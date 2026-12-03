@@ -67,6 +67,10 @@ type Handler struct {
 	metadata       MetadataReader
 	manifestSyncer ManifestSyncer
 
+	// nodeDrainer cordons and drains a node before the hook reboots it to boot the installer it
+	// installed, and uncordons it once the node runs that installer.
+	nodeDrainer NodeDrainer
+
 	// newApplier builds the applier that talks to a machine with the talosconfig of its cluster.
 	newApplier func(clusterName string, config *talosconfig.Config) Applier
 
@@ -104,6 +108,7 @@ func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration,
 		timeout:         timeout,
 		metadata:        metadata,
 		manifestSyncer:  NewKubeManifestSyncer(log),
+		nodeDrainer:     NewKubeNodeDrainer(log),
 		newApplier:      applierFor,
 		talosEndpoint:   talosEndpoint,
 		manifestsSynced: map[string]bool{},
@@ -377,6 +382,14 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 
 		h.log.Info("machine configuration is already applied", "machine", machine, "endpoint", endpoint)
 
+		if installer != "" {
+			// The machine runs the installer its machine configuration names, so the reboot the hook
+			// asked for is over and the node can take workload again.
+			if err := h.uncordonNode(ctx, req.Desired.Machine); err != nil {
+				return errors.Wrapf(err, "uncordoning machine %q after its Talos upgrade", machine)
+			}
+		}
+
 		return nil
 	}
 
@@ -393,11 +406,12 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 			return errors.Wrapf(err, "installing the Talos image machine %q names", machine)
 		}
 
-		// The upgrade RPC reboots the node itself. When it does not, the node has to boot the image it
-		// installed.
+		// The install RPC writes the installer to the install partition without booting it, so the
+		// hook reboots the node itself, and only when the node is neither already booting the
+		// installer it installed nor unreachable, where a reboot boots the image it already runs.
 		state, err := applier.MachineState(ctx, endpoint)
 		if err != nil {
-			h.log.Info("the machine does not answer after the Talos upgrade it started", "machine", machine, "endpoint", endpoint, "error", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
+			h.log.Info("the machine does not answer after the Talos install it finished", "machine", machine, "endpoint", endpoint, "error", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
 			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
 			resp.Message = fmt.Sprintf("machine %q is booting the Talos installer of its machine configuration", machine)
 
@@ -405,6 +419,23 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		}
 
 		if !state.Upgrading() {
+			// Talos boots the installer it wrote to the install partition only when the node reboots,
+			// and it neither cordons nor drains a node it reboots, so the hook moves the workload of
+			// the node off it first: a reboot would otherwise stop the pods of the node without
+			// scheduling them on its peers.
+			drained, err := h.drainNode(ctx, req.Desired.Machine)
+			if err != nil {
+				return errors.Wrapf(err, "draining machine %q before it boots its Talos installer", machine)
+			}
+
+			if !drained {
+				h.log.Info("the machine is still draining before it boots its Talos installer", "machine", machine, "endpoint", endpoint, "retryAfterSeconds", DefaultRetryAfterSeconds)
+				resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+				resp.Message = fmt.Sprintf("machine %q is draining before it boots the Talos installer of its machine configuration", machine)
+
+				return nil
+			}
+
 			if err := applier.Reboot(ctx, endpoint); err != nil {
 				return errors.Wrapf(err, "rebooting machine %q after the Talos upgrade", machine)
 			}
@@ -424,6 +455,66 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 	}
 
 	return nil
+}
+
+// workloadClusterKubeconfig returns the kubeconfig Cluster API keeps for the workload cluster the
+// machine belongs to.
+func (h *Handler) workloadClusterKubeconfig(ctx context.Context, machine clusterv1.Machine) ([]byte, error) {
+	name := secret.Name(machine.Spec.ClusterName, secret.Kubeconfig)
+
+	data, err := h.metadata.Secret(ctx, machine.Namespace, name)
+	if err != nil {
+		return nil, err
+	}
+
+	if data == nil {
+		return nil, errors.Errorf("the kubeconfig secret %q of cluster %q does not exist yet", name, machine.Spec.ClusterName)
+	}
+
+	kubeconfig, ok := data[secret.KubeconfigDataName]
+	if !ok || len(kubeconfig) == 0 {
+		return nil, errors.Errorf("the kubeconfig secret %q of cluster %q has no key %q", name, machine.Spec.ClusterName, secret.KubeconfigDataName)
+	}
+
+	return kubeconfig, nil
+}
+
+// drainNode cordons and drains the workload cluster node of a machine before the hook reboots it to
+// boot the installer it installed. It reports false while the workload of the node has not moved.
+func (h *Handler) drainNode(ctx context.Context, machine clusterv1.Machine) (bool, error) {
+	kubeconfig, addresses, err := h.nodeDrainerArgs(ctx, machine)
+	if err != nil {
+		return false, err
+	}
+
+	return h.nodeDrainer.Drain(ctx, kubeconfig, addresses)
+}
+
+// uncordonNode lets the node of a machine take workload again after it booted the installer its
+// machine configuration names.
+func (h *Handler) uncordonNode(ctx context.Context, machine clusterv1.Machine) error {
+	kubeconfig, addresses, err := h.nodeDrainerArgs(ctx, machine)
+	if err != nil {
+		return err
+	}
+
+	return h.nodeDrainer.Uncordon(ctx, kubeconfig, addresses)
+}
+
+// nodeDrainerArgs returns the kubeconfig of the workload cluster and the addresses the infrastructure
+// provider reported for the machine, which identify its node in that cluster.
+func (h *Handler) nodeDrainerArgs(ctx context.Context, machine clusterv1.Machine) ([]byte, []clusterv1.MachineAddress, error) {
+	kubeconfig, err := h.workloadClusterKubeconfig(ctx, machine)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	addresses, err := h.metadata.MachineAddresses(ctx, machine.Namespace, machine.Name)
+	if err != nil {
+		return nil, nil, errors.Wrapf(err, "reading the addresses of machine %q", machine.Name)
+	}
+
+	return kubeconfig, addresses, nil
 }
 
 // syncManifests syncs the bootstrap manifests a node rendered for the target Kubernetes version to the
@@ -489,20 +580,9 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 	}
 
 	// The workload cluster kubeconfig is the secret Cluster API names <cluster>-kubeconfig.
-	kubeconfigName := secret.Name(machine.Spec.ClusterName, secret.Kubeconfig)
-
-	kubeconfigData, err := h.metadata.Secret(ctx, machine.Namespace, kubeconfigName)
+	kubeconfig, err := h.workloadClusterKubeconfig(ctx, machine)
 	if err != nil {
 		return 0, false, err
-	}
-
-	if kubeconfigData == nil {
-		return 0, false, errors.Errorf("the kubeconfig secret %q of cluster %q does not exist yet, so the bootstrap manifests cannot be synced to the workload cluster", kubeconfigName, machine.Spec.ClusterName)
-	}
-
-	kubeconfig, ok := kubeconfigData[secret.KubeconfigDataName]
-	if !ok || len(kubeconfig) == 0 {
-		return 0, false, errors.Errorf("the kubeconfig secret %q of cluster %q has no key %q", kubeconfigName, machine.Spec.ClusterName, secret.KubeconfigDataName)
 	}
 
 	// Only a Kubernetes version upgrade syncs the bootstrap manifests. The decision comes from the

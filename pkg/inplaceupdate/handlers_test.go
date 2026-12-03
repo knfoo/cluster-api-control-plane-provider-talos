@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
+	"sigs.k8s.io/cluster-api/util/secret"
 )
 
 // fakeHandler builds a handler around a fake node. The metadata reader stands in for the
@@ -34,6 +36,7 @@ func fakeHandler(applier Applier, metadata MetadataReader) *Handler {
 		return applier
 	}, everyAddressIsAnEndpoint)
 	handler.manifestSyncer = nil
+	handler.nodeDrainer = &fakeDrainer{drained: true}
 
 	return handler
 }
@@ -99,13 +102,14 @@ type fakeApplier struct {
 	// upgrades and reboots record the upgrade and reboot calls the hooks made on the node.
 	upgrades []string
 	reboots  int
+	// pulls records the installer the hook asked the node to pull before installing it.
+	pulls []string
+	// pullError stands in for a node that cannot pull the installer its machine configuration names.
+	pullError error
 	// installed is the installer the node is writing to its install partition, which it runs only
 	// after it booted again.
 	installed string
-	// upgradeDoesNotReboot stands in for an upgrade that leaves the node running, so the hook has to
-	// reboot it itself.
-	upgradeDoesNotReboot bool
-	// upgradeError stands in for a node that reports the upgrade of its install partition failed.
+	// upgradeError stands in for a node that reports the install of its install partition failed.
 	upgradeError error
 	// stateError makes the fake node fail to report its machine state, the way a node that does not
 	// answer the Talos API while it is booting does.
@@ -172,24 +176,24 @@ func (f *fakeApplier) MachineState(_ context.Context, _ string) (MachineState, e
 	return MachineState{Image: f.image, Stage: f.stage}, nil
 }
 
-// Upgrade stands in for the LifecycleService upgrade of a node: the node writes the image to its
-// install partition and boots it, which is the part of the upgrade the hook has to wait for.
+// Upgrade stands in for the LifecycleService upgrade of a node: the node pulls the installer into
+// the containerd instance it installs from, writes it to its install partition, and keeps running,
+// because the install itself does not boot the image it wrote.
 func (f *fakeApplier) Upgrade(_ context.Context, _ string, image string) error {
+	f.pulls = append(f.pulls, image)
+
+	if f.pullError != nil {
+		return fmt.Errorf("pulling the Talos installer %q on node %q: %w", image, "10.0.0.1", f.pullError)
+	}
+
 	f.upgrades = append(f.upgrades, image)
 
 	if f.upgradeError != nil {
-		return f.upgradeError
+		return fmt.Errorf("installing the Talos image %q on node %q: %w", image, "10.0.0.1", f.upgradeError)
 	}
 
 	f.installed = image
-
-	if f.upgradeDoesNotReboot {
-		f.stage = machineruntime.MachineStageRunning
-
-		return nil
-	}
-
-	f.stage = machineruntime.MachineStageUpgrading
+	f.stage = machineruntime.MachineStageRunning
 
 	return nil
 }
@@ -215,6 +219,45 @@ func talosImageOfInstaller(reference string) TalosImage {
 	parsed := parseInstaller(reference)
 
 	return TalosImage{Version: parsed.Version, Schematic: parsed.Schematic}
+}
+
+// fakeDrainer stands in for the drainer of the workload cluster nodes: it records the drain and
+// uncordon calls the hooks made, and reports whether the node it was asked about is drained.
+type fakeDrainer struct {
+	drained      bool
+	drainError   error
+	uncordonErr  error
+	drainRuns    int
+	uncordonRuns int
+	kubeconfigs  [][]byte
+	addresses    []clusterv1.MachineAddress
+}
+
+func (d *fakeDrainer) Drain(_ context.Context, kubeconfig []byte, addresses []clusterv1.MachineAddress) (bool, error) {
+	d.drainRuns++
+	d.kubeconfigs = append(d.kubeconfigs, kubeconfig)
+	d.addresses = addresses
+
+	if d.drainError != nil {
+		return false, d.drainError
+	}
+
+	return d.drained, nil
+}
+
+func (d *fakeDrainer) Uncordon(_ context.Context, kubeconfig []byte, addresses []clusterv1.MachineAddress) error {
+	d.uncordonRuns++
+	d.kubeconfigs = append(d.kubeconfigs, kubeconfig)
+	d.addresses = addresses
+
+	return d.uncordonErr
+}
+
+// withKubeconfig adds the workload cluster kubeconfig the drainer reads to the fake cluster objects.
+func (f *fakeMetadata) withKubeconfig() *fakeMetadata {
+	f.secrets[secret.Name("test-cluster", secret.Kubeconfig)] = map[string][]byte{secret.KubeconfigDataName: []byte("kubeconfig-of-test-cluster")}
+
+	return f
 }
 
 // BootstrapManifests stands in for GetBootstrapManifests on a real node: the kube-proxy
@@ -1385,14 +1428,13 @@ func TestUpdateMachineInstallsTheInstallerOfTheMachineConfiguration(t *testing.T
 	g.Expect(applier.upgrades).To(HaveLen(1))
 }
 
-// TestUpdateMachineRebootsANodeTheUpgradeDidNotReboot checks that a node that installed its installer
-// without rebooting itself is rebooted by the hook, and stays in progress while it boots.
-func TestUpdateMachineRebootsANodeTheUpgradeDidNotReboot(t *testing.T) {
+// TestUpdateMachineRebootsTheNodeAfterTheInstallFinished checks that the hook boots the node after
+// the install of the installer finished, and keeps the update in progress while the node boots.
+func TestUpdateMachineRebootsTheNodeAfterTheInstallFinished(t *testing.T) {
 	g := NewWithT(t)
 
 	applier := newFakeApplier()
 	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
-	applier.upgradeDoesNotReboot = true
 	handler := fakeHandler(applier, clusterMetadata())
 
 	request := &runtimehooksv1.UpdateMachineRequest{
@@ -1495,6 +1537,179 @@ func TestUpdateMachineFailsWhenTheNodeReportsTheUpgradeFailed(t *testing.T) {
 	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
 	g.Expect(resp.Message).To(ContainSubstring("installing the Talos image machine \"control-plane-1\" names"))
 	g.Expect(applier.upgrades).To(HaveLen(1))
+	g.Expect(applier.installed).To(BeEmpty(), "the install of the installer failed")
+	g.Expect(applier.reboots).To(BeZero())
+}
+
+// TestUpdateMachineFailsWhenTheInstallerPullFails checks that a node which cannot pull the installer
+// its machine configuration names is reported as a failed update: the install never started, so the
+// hook does not reboot the node.
+func TestUpdateMachineFailsWhenTheInstallerPullFails(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	applier.pullError = errors.New("no such image factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(resp.Message).To(ContainSubstring("pulling the Talos installer \"factory.talos.dev/installer/aaaaaaaa:v1.14.5\""))
+	g.Expect(applier.pulls).To(Equal([]string{"factory.talos.dev/installer/aaaaaaaa:v1.14.5"}))
+	g.Expect(applier.upgrades).To(BeEmpty(), "the node installs an installer it could not pull")
+	g.Expect(applier.reboots).To(BeZero(), "a node whose install never started is not rebooted")
+}
+
+// TestUpdateMachineDoesNotRebootAgainWithoutASuccessfulInstall checks that a node rebooted once that
+// still runs the old Talos image is rebooted again only when the install of the installer finished.
+func TestUpdateMachineDoesNotRebootAgainWithoutASuccessfulInstall(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(applier.reboots).To(Equal(1), "the node boots the installer the install wrote")
+
+	// The node came back up running the Talos image it ran before, and the pull of the installer
+	// fails, so the second call has no finished install to reboot for.
+	applier.stage = machineruntime.MachineStageRunning
+	applier.pullError = errors.New("the node does not answer the image pull")
+
+	second := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, second)
+
+	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(applier.pulls).To(HaveLen(2), "the hook pulled the installer again on the second call")
+	g.Expect(applier.upgrades).To(HaveLen(1), "the second call installed nothing")
+	g.Expect(applier.reboots).To(Equal(1), "a node that still runs the old image is rebooted only after a finished install")
+}
+
+// TestUpdateMachineDrainsTheNodeBeforeItReboots checks that the hook does not boot a node whose
+// workload still runs on it: while the drain reports pods left on the node, the update stays in
+// progress with RetryAfterSeconds and the node is not rebooted. Once the pods have moved, the next
+// call boots the node.
+func TestUpdateMachineDrainsTheNodeBeforeItReboots(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	drainer := &fakeDrainer{}
+	handler := fakeHandler(applier, clusterMetadata().withKubeconfig())
+	handler.nodeDrainer = drainer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the drain of the node is not finished")
+	g.Expect(first.Message).To(ContainSubstring("draining"))
+	g.Expect(drainer.drainRuns).To(Equal(1))
+	g.Expect(drainer.kubeconfigs[0]).To(Equal([]byte("kubeconfig-of-test-cluster")), "the drain uses the kubeconfig of the workload cluster")
+	g.Expect(drainer.addresses).To(Equal([]clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.1"}}))
+	g.Expect(applier.upgrades).To(HaveLen(1), "the installer is written to the install partition before the node is drained")
+	g.Expect(applier.reboots).To(BeZero(), "a node whose workload has not moved is not rebooted")
+
+	drainer.drained = true
+
+	second := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, second)
+
+	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(drainer.drainRuns).To(Equal(2))
+	g.Expect(applier.reboots).To(Equal(1), "the node boots the installer only after its workload left it")
+}
+
+// TestUpdateMachineUncordonsTheNodeThatBootedTheInstaller checks that the node the hook drained is
+// let take workload again once it runs the installer its machine configuration names.
+func TestUpdateMachineUncordonsTheNodeThatBootedTheInstaller(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	drainer := &fakeDrainer{drained: true}
+	handler := fakeHandler(applier, clusterMetadata().withKubeconfig())
+	handler.nodeDrainer = drainer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+
+	g.Expect(applier.reboots).To(Equal(1))
+	g.Expect(drainer.uncordonRuns).To(BeZero(), "the node has not booted the installer yet")
+
+	// The node came back up running the Talos image it installed.
+	applier.bootNode()
+
+	second := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, second)
+
+	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(second.RetryAfterSeconds).To(BeZero(), "the machine runs the installer its machine configuration names")
+	g.Expect(drainer.uncordonRuns).To(Equal(1), "the node that runs the installer is uncordoned")
+}
+
+// TestUpdateMachineFailsWhenTheDrainFails checks that a drain the workload cluster API rejects is a
+// failed update rather than a reboot: the hook never boots a node it could not drain.
+func TestUpdateMachineFailsWhenTheDrainFails(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	drainer := &fakeDrainer{drainError: errors.New("cordoning node control-plane-1 of the workload cluster: the API is unreachable")}
+	handler := fakeHandler(applier, clusterMetadata().withKubeconfig())
+	handler.nodeDrainer = drainer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(resp.Message).To(ContainSubstring("draining machine \"control-plane-1\" before it boots its Talos installer"))
 	g.Expect(applier.reboots).To(BeZero())
 }
 

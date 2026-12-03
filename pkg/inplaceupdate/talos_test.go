@@ -7,12 +7,15 @@ package inplaceupdate
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/cosi-project/runtime/pkg/resource"
 	"github.com/cosi-project/runtime/pkg/state"
 	. "github.com/onsi/gomega"
 	"github.com/pkg/errors"
+	common "github.com/siderolabs/talos/pkg/machinery/api/common"
+	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	"github.com/siderolabs/talos/pkg/machinery/resources/k8s"
 	"github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	grpccodes "google.golang.org/grpc/codes"
@@ -307,4 +310,130 @@ func TestDryRunOfAnUnreachableNodeIsAnError(t *testing.T) {
 	g.Expect(err).NotTo(BeNil())
 	g.Expect(err.Error()).To(ContainSubstring("127.0.0.1:30000"))
 	g.Expect(apply).To(Equal(ApplyStatus{}))
+}
+
+// fakePullStream and fakeInstallStream stand in for the response streams of the pull and the
+// upgrade RPCs of a Talos node.
+type fakePullStream struct {
+	responses []*machineapi.ImageServicePullResponse
+	err       error
+}
+
+func (s *fakePullStream) Recv() (*machineapi.ImageServicePullResponse, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	if len(s.responses) == 0 {
+		return nil, io.EOF
+	}
+
+	response := s.responses[0]
+	s.responses = s.responses[1:]
+
+	return response, nil
+}
+
+type fakeInstallStream struct {
+	responses []*machineapi.LifecycleServiceUpgradeResponse
+	err       error
+}
+
+func (s *fakeInstallStream) Recv() (*machineapi.LifecycleServiceUpgradeResponse, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	if len(s.responses) == 0 {
+		return nil, io.EOF
+	}
+
+	response := s.responses[0]
+	s.responses = s.responses[1:]
+
+	return response, nil
+}
+
+// TestPulledImageReturnsTheNameTheNodePulled checks that the installer the node installs is the
+// image name the pull RPC answers with, not the reference the machine configuration names.
+func TestPulledImageReturnsTheNameTheNodePulled(t *testing.T) {
+	g := NewWithT(t)
+
+	stream := &fakePullStream{responses: []*machineapi.ImageServicePullResponse{
+		{Response: &machineapi.ImageServicePullResponse_PullProgress{PullProgress: &machineapi.ImageServicePullProgress{LayerId: "sha256:layer"}}},
+		{Response: &machineapi.ImageServicePullResponse_Name{Name: "factory.talos.dev/installer/aaaaaaaa:v1.14.5"}},
+	}}
+
+	pulled, err := pulledImage(stream, "10.0.0.1:30000", "factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pulled).To(Equal("factory.talos.dev/installer/aaaaaaaa:v1.14.5"))
+}
+
+// TestPulledImageFailsWhenThePullFails checks that a pull the node answers with an error, or one
+// that ends without an image name, is an error: the hook must not install an installer the node
+// never pulled.
+func TestPulledImageFailsWhenThePullFails(t *testing.T) {
+	g := NewWithT(t)
+
+	_, err := pulledImage(&fakePullStream{err: errors.New("context deadline exceeded")}, "10.0.0.1:30000", "factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("pulling the Talos installer \"factory.talos.dev/installer/aaaaaaaa:v1.14.5\" on node \"10.0.0.1:30000\""))
+
+	_, err = pulledImage(&fakePullStream{responses: []*machineapi.ImageServicePullResponse{
+		{Response: &machineapi.ImageServicePullResponse_PullProgress{PullProgress: &machineapi.ImageServicePullProgress{LayerId: "sha256:layer"}}},
+	}}, "10.0.0.1:30000", "factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("returned no image name"))
+}
+
+// TestInstallFinishedTreatsACleanStreamEndAsADoneInstall checks that the install of an installer is
+// done only when the upgrade stream ends with no error and no failed exit code.
+func TestInstallFinishedTreatsACleanStreamEndAsADoneInstall(t *testing.T) {
+	g := NewWithT(t)
+
+	stream := &fakeInstallStream{responses: []*machineapi.LifecycleServiceUpgradeResponse{
+		{Progress: &machineapi.LifecycleServiceInstallProgress{Response: &machineapi.LifecycleServiceInstallProgress_Message{Message: "writing the image to the install partition"}}},
+		{Progress: &machineapi.LifecycleServiceInstallProgress{Response: &machineapi.LifecycleServiceInstallProgress_ExitCode{ExitCode: 0}}},
+	}}
+
+	g.Expect(installFinished(stream, "10.0.0.1:30000", "factory.talos.dev/installer/aaaaaaaa:v1.14.5")).To(BeNil())
+}
+
+// TestInstallFinishedFailsWhenTheInstallFails checks that neither a failed exit code nor a broken
+// stream is read as a finished install: the node did not write the installer, so the hook has no
+// reason to reboot it.
+func TestInstallFinishedFailsWhenTheInstallFails(t *testing.T) {
+	g := NewWithT(t)
+
+	err := installFinished(&fakeInstallStream{responses: []*machineapi.LifecycleServiceUpgradeResponse{
+		{Progress: &machineapi.LifecycleServiceInstallProgress{Response: &machineapi.LifecycleServiceInstallProgress_ExitCode{ExitCode: 1}}},
+	}}, "10.0.0.1:30000", "factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("failed with exit code 1"))
+
+	err = installFinished(&fakeInstallStream{err: errors.New("connection reset")}, "10.0.0.1:30000", "factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err.Error()).To(ContainSubstring("installing the Talos image \"factory.talos.dev/installer/aaaaaaaa:v1.14.5\" on node \"10.0.0.1:30000\""))
+}
+
+// TestInstallerRequestsNameTheContainerdInstanceTalosInstallsFrom checks that the pull and the install
+// of an installer name the containerd instance of the Talos node: the CRI driver against the system
+// namespace. The containerd driver with the CRI namespace is the instance Talos v1.14 answers with
+// "cannot use CRI namespace with containerd driver".
+func TestInstallerRequestsNameTheContainerdInstanceTalosInstallsFrom(t *testing.T) {
+	g := NewWithT(t)
+
+	pull := installerPullRequest("factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(pull.ImageRef).To(Equal("factory.talos.dev/installer/aaaaaaaa:v1.14.5"))
+	g.Expect(pull.Containerd).To(Equal(&common.ContainerdInstance{
+		Driver:    common.ContainerDriver_CRI,
+		Namespace: common.ContainerdNamespace_NS_SYSTEM,
+	}))
+
+	upgrade := installerUpgradeRequest("factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+	g.Expect(upgrade.Source.ImageName).To(Equal("factory.talos.dev/installer/aaaaaaaa:v1.14.5"))
+	g.Expect(upgrade.Containerd).To(Equal(&common.ContainerdInstance{
+		Driver:    common.ContainerDriver_CRI,
+		Namespace: common.ContainerdNamespace_NS_SYSTEM,
+	}))
 }

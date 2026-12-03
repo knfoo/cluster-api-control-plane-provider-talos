@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
+	"sigs.k8s.io/cluster-api/util/secret"
 )
 
 // fakeMetadata stands in for the management cluster objects the extension reads to render
@@ -84,8 +85,9 @@ func clusterMetadata() *fakeMetadata {
 			"worker-2":        {{Type: clusterv1.MachineInternalIP, Address: "10.0.0.1"}},
 		},
 		secrets: map[string]map[string][]byte{
-			"test-cluster-talos":                   {"bundle": bundleYAML},
-			"test-cluster" + talosConfigSecretName: {"talosconfig": fakeTalosConfig("test-cluster", "10.0.0.1")},
+			"test-cluster-talos":                           {"bundle": bundleYAML},
+			"test-cluster" + talosConfigSecretName:         {"talosconfig": fakeTalosConfig("test-cluster", "10.0.0.1")},
+			secret.Name("test-cluster", secret.Kubeconfig): {secret.KubeconfigDataName: []byte("kubeconfig-of-test-cluster")},
 		},
 	}
 }
@@ -318,4 +320,71 @@ func TestUpdateMachineIdempotentGeneratedConfig(t *testing.T) {
 	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(second.RetryAfterSeconds).To(BeZero())
 	g.Expect(applier.applyRuns).To(Equal(1))
+}
+
+// nocloudInstallerSchematic is the Image Factory schematic of the installer of a Talos v1.14
+// control plane node.
+const nocloudInstallerSchematic = "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba"
+
+func installerPatch(version string) string {
+	return "machine:\n  install:\n    image: factory.talos.dev/nocloud-installer/" + nocloudInstallerSchematic + ":" + version + "\n"
+}
+
+// TestCanUpdateMachineInPlaceForAGeneratedTalosPatch checks an in-place Talos patch of a generated
+// control plane configuration: a strategic patch names the installer of a newer patch of the Talos
+// minor version the node runs. Talos renders the empty optional settings of the machine install
+// block as null, so the diff of the install block carries the image and a null wipe, which the hook
+// has to read as an installer change rather than as a change that needs a reboot.
+func TestCanUpdateMachineInPlaceForAGeneratedTalosPatch(t *testing.T) {
+	g := NewWithT(t)
+
+	patches := []string{
+		hostnamePatch,
+		"machine:\n  sysctls:\n    net.ipv4.tcp_keepalive_time: {{ .keepalive }}\n",
+		"apiVersion: v1alpha1\nkind: KubeletConfig\nconfig:\n  maxPods: 120\n",
+	}
+	variables := map[string]string{"hostname": "control-plane-1", "keepalive": "900"}
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.5", Schematic: nocloudInstallerSchematic}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(),
+		canUpdateRequest(
+			generatedConfig(patches, variables),
+			generatedConfig(append(patches, installerPatch("v1.14.7")), variables),
+			"talos-image", "v1.33.1", "v1.33.1",
+		),
+		resp,
+	)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), "the Talos patch is applied in place")
+	g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty())
+	g.Expect(applier.dryRunRuns).To(Equal(1))
+	g.Expect(applier.dryRunConfigs[0]).NotTo(ContainSubstring("v1.14.7"), "the DryRun runs without the installer the node installs")
+	g.Expect(applier.dryRunConfigs[0]).To(ContainSubstring(`net.ipv4.tcp_keepalive_time: "900"`), "the DryRun covers the rest of the configuration")
+
+	update := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       generatedConfig(append(patches, installerPatch("v1.14.7")), variables),
+		},
+	}
+
+	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), update, first)
+
+	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the node has to boot the Talos image it installed")
+	g.Expect(applier.upgrades).To(Equal([]string{"factory.talos.dev/nocloud-installer/" + nocloudInstallerSchematic + ":v1.14.7"}))
+
+	applier.bootNode()
+
+	second := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), update, second)
+
+	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(second.RetryAfterSeconds).To(BeZero(), "the node runs the Talos patch the installer names")
 }
