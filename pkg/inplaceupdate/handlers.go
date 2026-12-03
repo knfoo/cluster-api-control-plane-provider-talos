@@ -361,17 +361,21 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 			return errors.Errorf("Talos needs a reboot to apply the installer of machine %q: %s", machine, decision.Reason)
 		}
 
-		if decision.InPlace {
-			if state.Upgrading() {
+		if state.Upgrading() {
+			if decision.InPlace {
 				h.log.Info("the machine is installing the Talos installer of its machine configuration", "machine", machine, "endpoint", endpoint, "stage", state.Stage, "retryAfterSeconds", DefaultRetryAfterSeconds)
-				resp.RetryAfterSeconds = DefaultRetryAfterSeconds
 				resp.Message = fmt.Sprintf("machine %q is installing the Talos installer of its machine configuration", machine)
-
-				return nil
+			} else {
+				h.log.Info("the machine runs the Talos installer of its machine configuration but has not finished booting", "machine", machine, "endpoint", endpoint, "stage", state.Stage, "retryAfterSeconds", DefaultRetryAfterSeconds)
+				resp.Message = fmt.Sprintf("machine %q is booting the Talos installer of its machine configuration", machine)
 			}
 
-			upgrading = true
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+
+			return nil
 		}
+
+		upgrading = decision.InPlace
 	}
 
 	// The installer the node installs is not a change Talos applies live, so while the node still runs
@@ -467,6 +471,18 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 			return nil
 		}
 
+		// The node leaves etcd while it reboots, so a control-plane node reboots only while the etcd
+		// members of its peers are healthy.
+		if status.hasControlPlane() {
+			if reason := h.unhealthyEtcdPeer(ctx, req.Desired.Machine, applier); reason != "" {
+				h.log.Info("the etcd members of the control-plane peers of the machine are not healthy, so it is not rebooted", "machine", machine, "endpoint", endpoint, "reason", reason, "retryAfterSeconds", DefaultRetryAfterSeconds)
+				resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+				resp.Message = fmt.Sprintf("machine %q waits for the etcd members of its control-plane peers to be healthy: %s", machine, reason)
+
+				return nil
+			}
+		}
+
 		installed, err := h.install(applier, req.Desired.Machine, endpoint, installer)
 		if err != nil && !installInProgress(err) {
 			return errors.Wrapf(err, "installing the Talos image machine %q names", machine)
@@ -512,6 +528,41 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 	}
 
 	return nil
+}
+
+// unhealthyEtcdPeer returns why the etcd member of a control-plane peer of a machine is not
+// healthy, or an empty string when all of them are.
+func (h *Handler) unhealthyEtcdPeer(ctx context.Context, machine clusterv1.Machine, applier Applier) string {
+	reader, ok := h.metadata.(ControlPlaneMachineReader)
+	if !ok {
+		return ""
+	}
+
+	machines, err := reader.ControlPlaneMachines(ctx, machine.Namespace, machine.Spec.ClusterName)
+	if err != nil {
+		return err.Error()
+	}
+
+	for _, peer := range machines {
+		if peer.Name == machine.Name {
+			continue
+		}
+
+		address, err := h.machineAddress(ctx, peer)
+		if err != nil {
+			return err.Error()
+		}
+
+		if address == "" {
+			return fmt.Sprintf("machine %q has no Talos endpoint", peer.Name)
+		}
+
+		if err := applier.EtcdHealthy(ctx, address); err != nil {
+			return err.Error()
+		}
+	}
+
+	return ""
 }
 
 // workloadClusterKubeconfig returns the kubeconfig Cluster API keeps for the workload cluster the

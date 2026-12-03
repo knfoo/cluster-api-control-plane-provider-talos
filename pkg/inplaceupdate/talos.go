@@ -224,6 +224,29 @@ func (a *TalosApplier) Reboot(ctx context.Context, endpoint string) error {
 	return nil
 }
 
+// EtcdHealthy returns an error when the etcd member of the node does not answer or reports errors.
+func (a *TalosApplier) EtcdHealthy(ctx context.Context, endpoint string) error {
+	client, err := a.nodeClient(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+
+	defer client.Close()
+
+	response, err := client.EtcdStatus(talosclient.WithNode(ctx, endpoint))
+	if err != nil {
+		return errors.Wrapf(err, "reading the etcd status of Talos node %q", endpoint)
+	}
+
+	for _, message := range response.GetMessages() {
+		if errs := message.GetMemberStatus().GetErrors(); len(errs) > 0 {
+			return errors.Errorf("the etcd member of Talos node %q reports errors: %s", endpoint, strings.Join(errs, "; "))
+		}
+	}
+
+	return nil
+}
+
 // nodeClient connects to a single node with the talosconfig of its cluster.
 func (a *TalosApplier) nodeClient(ctx context.Context, endpoint string) (*talosclient.Client, error) {
 	if endpoint == "" {
@@ -296,6 +319,9 @@ type Applier interface {
 	Upgrade(ctx context.Context, endpoint, image string) error
 	// Reboot boots the node again.
 	Reboot(ctx context.Context, endpoint string) error
+	// EtcdHealthy returns an error when the etcd member of the node does not answer or reports
+	// errors.
+	EtcdHealthy(ctx context.Context, endpoint string) error
 	// BootstrapManifests returns the bootstrap manifests (kube-proxy, CoreDNS) the node has for
 	// its Kubernetes cluster, as Talos stores them in its COSI state.
 	BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error)

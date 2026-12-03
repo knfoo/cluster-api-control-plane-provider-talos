@@ -11,8 +11,10 @@ import (
 	"testing"
 
 	. "github.com/onsi/gomega"
+	machineruntime "github.com/siderolabs/talos/pkg/machinery/resources/runtime"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
 )
 
@@ -239,6 +241,112 @@ func TestUpdateMachineNodeStatusUnreachable(t *testing.T) {
 
 			g.Expect(applier.applyRuns).To(BeZero())
 			g.Expect(handler.installs).To(BeEmpty())
+		})
+	}
+}
+
+// controlPlaneMetadata adds the control-plane Machines of the cluster to the fake cluster objects.
+type controlPlaneMetadata struct {
+	*fakeMetadata
+
+	machines []clusterv1.Machine
+}
+
+func (m *controlPlaneMetadata) ControlPlaneMachines(_ context.Context, _, _ string) ([]clusterv1.Machine, error) {
+	return m.machines, nil
+}
+
+// TestUpdateMachineWaitsForHealthyEtcdPeers checks that a control-plane node is neither installed
+// nor rebooted while the etcd member of a control-plane peer is not healthy.
+func TestUpdateMachineWaitsForHealthyEtcdPeers(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	applier.etcdErrors = map[string]error{"10.0.0.2": errors.New("the etcd member of Talos node \"10.0.0.2\" reports errors: etcdserver: no leader")}
+	metadata := &controlPlaneMetadata{
+		fakeMetadata: clusterMetadata(),
+		machines:     []clusterv1.Machine{machine("control-plane-1", "v1.33.1"), machine("control-plane-2", "v1.33.1")},
+	}
+	handler := fakeHandler(applier, metadata)
+	request := installerUpdateRequest()
+
+	held := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, held)
+
+	g.Expect(held.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(held.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(held.Message).To(ContainSubstring("etcdserver: no leader"))
+	g.Expect(handler.installs).To(BeEmpty(), "nothing is installed while a peer's etcd member is not healthy")
+
+	delete(applier.etcdErrors, "10.0.0.2")
+
+	started := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, started)
+
+	g.Expect(started.Message).To(ContainSubstring("is installing the Talos installer"))
+
+	finishInstalls(handler)
+
+	applier.etcdErrors["10.0.0.2"] = errors.New("reading the etcd status of Talos node \"10.0.0.2\": connection refused")
+
+	installed := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, installed)
+
+	g.Expect(installed.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(installed.Message).To(ContainSubstring("etcd"))
+	g.Expect(applier.reboots).To(BeZero(), "the node is not rebooted while a peer's etcd member is not healthy")
+
+	delete(applier.etcdErrors, "10.0.0.2")
+
+	rebooted := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, rebooted)
+
+	g.Expect(rebooted.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(applier.upgrades).To(HaveLen(1))
+	g.Expect(applier.reboots).To(Equal(1))
+}
+
+// TestUpdateMachineWaitsForTheNodeToFinishBooting checks that a node that already runs the installer
+// its machine configuration names is not reported done, nor uncordoned, while it is still booting.
+func TestUpdateMachineWaitsForTheNodeToFinishBooting(t *testing.T) {
+	for _, stage := range []machineruntime.MachineStage{machineruntime.MachineStageBooting, machineruntime.MachineStageRebooting, machineruntime.MachineStageUpgrading} {
+		t.Run(stage.String(), func(t *testing.T) {
+			g := NewWithT(t)
+
+			applier := newFakeApplier()
+			applier.image = talosImageOfInstaller("factory.talos.dev/installer/aaaaaaaa:v1.14.5")
+			applier.stage = stage
+			drainer := &fakeDrainer{drained: true}
+			handler := fakeHandler(applier, clusterMetadata().withKubeconfig())
+			handler.nodeDrainer = drainer
+			request := installerUpdateRequest()
+
+			booting := &runtimehooksv1.UpdateMachineResponse{}
+			handler.UpdateMachine(context.Background(), request, booting)
+
+			g.Expect(booting.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+			g.Expect(booting.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+			g.Expect(booting.Message).To(ContainSubstring("is booting the Talos installer"))
+			g.Expect(applier.applyRuns).To(BeZero())
+			g.Expect(drainer.uncordonRuns).To(BeZero())
+
+			applier.stage = machineruntime.MachineStageRunning
+
+			applied := &runtimehooksv1.UpdateMachineResponse{}
+			handler.UpdateMachine(context.Background(), request, applied)
+
+			g.Expect(applied.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+			g.Expect(applier.applyRuns).To(Equal(1))
+
+			done := &runtimehooksv1.UpdateMachineResponse{}
+			handler.UpdateMachine(context.Background(), request, done)
+
+			g.Expect(done.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+			g.Expect(done.RetryAfterSeconds).To(BeZero())
+			g.Expect(drainer.uncordonRuns).To(Equal(1))
+			g.Expect(applier.upgrades).To(BeEmpty())
 		})
 	}
 }

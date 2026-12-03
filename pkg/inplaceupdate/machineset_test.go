@@ -851,6 +851,12 @@ func (silentApplier) Reboot(ctx context.Context, _ string) error {
 	return errors.New("the node did not answer")
 }
 
+func (silentApplier) EtcdHealthy(ctx context.Context, _ string) error {
+	<-ctx.Done()
+
+	return errors.New("the node did not answer")
+}
+
 func (silentApplier) BootstrapManifests(ctx context.Context, _ string) ([]*unstructured.Unstructured, error) {
 	<-ctx.Done()
 

@@ -116,6 +116,8 @@ type fakeApplier struct {
 	stateError error
 	// nodeStatusError makes the fake node fail to report its Kubernetes components.
 	nodeStatusError error
+	// etcdErrors makes the etcd member of the node at an endpoint report it is not healthy.
+	etcdErrors map[string]error
 	// upgradeGate, when set, holds every Upgrade until the test closes it, the way a node pulling a
 	// large installer does for longer than one hook request.
 	upgradeGate chan struct{}
@@ -216,6 +218,10 @@ func (f *fakeApplier) Reboot(_ context.Context, _ string) error {
 	f.stage = machineruntime.MachineStageRebooting
 
 	return nil
+}
+
+func (f *fakeApplier) EtcdHealthy(_ context.Context, endpoint string) error {
+	return f.etcdErrors[endpoint]
 }
 
 // bootNode lets a test boot the fake node into the image it installed.
