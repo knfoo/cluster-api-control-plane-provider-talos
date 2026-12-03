@@ -6,16 +6,27 @@ package controllers
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/feature"
 	"sigs.k8s.io/cluster-api/util/collections"
+	"sigs.k8s.io/cluster-api/util/conditions"
 
 	controlplanev1 "github.com/siderolabs/cluster-api-control-plane-provider-talos/api/v1beta1"
+	"github.com/siderolabs/cluster-api-control-plane-provider-talos/pkg/inplaceupdate"
 )
+
+// preUpdateHookRequeue is how often a control plane whose rollout is held looks at its Machines again.
+const preUpdateHookRequeue = 30 * time.Second
 
 func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 	ctx context.Context,
@@ -32,6 +43,16 @@ func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 
 	switch tcp.Spec.RolloutStrategy.Type {
 	case controlplanev1.RollingUpdateStrategyType:
+		// A held Machine is neither updated in place nor rolled out: the rollout goes on with the other
+		// Machines and waits once only held ones are left, before it surges a Machine it could not use.
+		if held := machinesRequireUpgrade.Filter(hasPreUpdateHook); held.Len() > 0 {
+			machinesRequireUpgrade = machinesRequireUpgrade.Difference(held)
+
+			if machinesRequireUpgrade.Len() == 0 {
+				return waitForPreUpdateHooks(logger, tcp, controlplanev1.MachinesSpecUpToDateCondition, controlplanev1.RollingUpdateInProgressReason, held), nil
+			}
+		}
+
 		// RolloutStrategy is currently defaulted and validated to be RollingUpdate
 		maxNodes := tcp.Spec.GetReplicas() + int32(tcp.Spec.RolloutStrategy.RollingUpdate.MaxSurge.IntValue())
 		if int32(controlPlane.Machines.Len()) < maxNodes {
@@ -55,6 +76,11 @@ func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 		deleteMachine, err := selectMachineForScaleDown(ctx, controlPlane, machinesRequireUpgrade)
 		if err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "failed to pick Control Plane Machine to scale down")
+		}
+
+		// The pick prefers an unhealthy Machine of the whole control plane, which can be a held one.
+		if hasPreUpdateHook(deleteMachine) {
+			return waitForPreUpdateHooks(logger, tcp, controlplanev1.MachinesSpecUpToDateCondition, controlplanev1.RollingUpdateInProgressReason, collections.FromMachines(deleteMachine)), nil
 		}
 
 		// The checks that already run before deleting a control-plane Machine gate the in-place update:
@@ -94,4 +120,34 @@ func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 		logger.Info("RolloutStrategy type is not set to RollingUpdateStrategyType, unable to determine the strategy for rolling out machines")
 		return ctrl.Result{}, nil
 	}
+}
+
+// hasPreUpdateHook is true when the Machine carries a pre-update hook annotation. Such a Machine is held:
+// the control plane neither updates it in place nor deletes it to roll it out or to scale down.
+func hasPreUpdateHook(machine *clusterv1.Machine) bool {
+	for name := range machine.Annotations {
+		if strings.HasPrefix(name, inplaceupdate.PreUpdateHookAnnotationPrefix+"/") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// waitForPreUpdateHooks reports on the TalosControlPlane that the held Machines wait for their pre-update
+// hooks and requeues. Removing an annotation also changes the Machine, which reconciles the control plane.
+func waitForPreUpdateHooks(logger logr.Logger, tcp *controlplanev1.TalosControlPlane, conditionType, reason string, held collections.Machines) ctrl.Result {
+	names := held.Names()
+	slices.Sort(names)
+
+	logger.Info("waiting for the pre-update hooks of machines", "machines", names)
+
+	conditions.Set(tcp, metav1.Condition{
+		Type:    conditionType,
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: fmt.Sprintf("Waiting for the pre-update hooks of machines %s", strings.Join(names, ", ")),
+	})
+
+	return ctrl.Result{RequeueAfter: preUpdateHookRequeue}
 }

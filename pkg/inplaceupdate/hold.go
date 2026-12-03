@@ -12,9 +12,10 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
-// PreUpdateHookAnnotationPrefix is the prefix of the Machine annotations that hold an in-place
-// update. While the Machine has an annotation named <prefix>/<name>, UpdateMachine does not start
-// an update of the machine; an update that already started is finished.
+// PreUpdateHookAnnotationPrefix is the prefix of the Machine annotations that hold a control-plane
+// Machine. While the Machine has an annotation named <prefix>/<name>, the TalosControlPlane neither
+// updates it in place nor deletes it to roll it out, and UpdateMachine does not start an update of
+// the machine; an update that already started is finished.
 const PreUpdateHookAnnotationPrefix = "pre-update.hook.controlplane.cluster.x-k8s.io"
 
 // preUpdateHooks returns the sorted names of the pre-update hook annotations of the live Machine.

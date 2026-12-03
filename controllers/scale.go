@@ -81,6 +81,10 @@ func (r *TalosControlPlaneReconciler) scaleDownControlPlane(
 		return ctrl.Result{}, err
 	}
 
+	if hasPreUpdateHook(deleteMachine) {
+		return waitForPreUpdateHooks(r.Log, tcp, controlplanev1.ResizedCondition, controlplanev1.ScalingDownReason, collections.FromMachines(deleteMachine)), nil
+	}
+
 	// The Machine being deleted is on its way out, so the checks do not wait for it.
 	if wait, ok, _ := r.controlPlaneChecks(ctx, tcp, controlPlane, deleteMachine); !ok {
 		return wait, nil

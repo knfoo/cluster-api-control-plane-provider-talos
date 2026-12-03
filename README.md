@@ -246,8 +246,9 @@ These changes are applied to the existing Machine:
 Any other change, such as a change of the Talos minor version, a change that needs a reboot or a change of the infrastructure machine, rolls the Machine out.
 An infrastructure machine field the infrastructure provider reads only when it provisions a host, such as `spec.image` of a Metal3 `Metal3Machine`, does not roll the Machine out: it is updated together with an in-place update.
 
-An in-place update of a Machine can be held by another controller, a health gate or a maintenance window for example.
-While the Machine has an annotation whose name starts with `pre-update.hook.controlplane.cluster.x-k8s.io/`, `UpdateMachine` does not start an update of it and reports the update in progress, naming the annotations that hold it:
+A control-plane Machine can be held by another controller, a health gate or a maintenance window for example.
+While the Machine has an annotation whose name starts with `pre-update.hook.controlplane.cluster.x-k8s.io/`, the TalosControlPlane neither updates it in place nor deletes it to roll it out or to scale down, with or without the `InPlaceUpdates` gate.
+A rolling update goes on with the Machines that are not held and waits once only held ones are left, naming them in the `MachinesSpecUpToDate` condition; `UpdateMachine` reports an update it was already called for in progress, naming the annotations that hold it:
 
 ```yaml
 apiVersion: cluster.x-k8s.io/v1beta2
@@ -258,4 +259,5 @@ metadata:
 ```
 
 An update the node already started (a machine configuration applied, a Kubernetes component or a Talos upgrade under way) is not held.
+A Machine deleted by hand, or by a MachineHealthCheck remediation, is not held either.
 For a cluster with a ClusterClass topology, a Kubernetes version upgrade can also be held with the `BeforeControlPlaneUpgrade` and `BeforeWorkersUpgrade` lifecycle hooks of Cluster API.
