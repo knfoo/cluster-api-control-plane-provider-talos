@@ -378,6 +378,9 @@ func TestCanUpdateMachineInPlaceForAGeneratedTalosPatch(t *testing.T) {
 
 	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the node has to boot the Talos image it installed")
+
+	finishInstalls(handler)
+
 	g.Expect(applier.upgrades).To(Equal([]string{"factory.talos.dev/nocloud-installer/" + nocloudInstallerSchematic + ":v1.14.7"}))
 
 	applier.bootNode()

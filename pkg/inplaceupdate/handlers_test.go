@@ -114,6 +114,11 @@ type fakeApplier struct {
 	// stateError makes the fake node fail to report its machine state, the way a node that does not
 	// answer the Talos API while it is booting does.
 	stateError error
+	// nodeStatusError makes the fake node fail to report its Kubernetes components.
+	nodeStatusError error
+	// upgradeGate, when set, holds every Upgrade until the test closes it, the way a node pulling a
+	// large installer does for longer than one hook request.
+	upgradeGate chan struct{}
 }
 
 func newFakeApplier() *fakeApplier {
@@ -153,6 +158,10 @@ func (f *fakeApplier) status(endpoint string, config []byte) ApplyStatus {
 func (f *fakeApplier) NodeStatus(_ context.Context, endpoint string) (NodeStatus, error) {
 	f.endpoints = append(f.endpoints, endpoint)
 
+	if f.nodeStatusError != nil {
+		return NodeStatus{}, f.nodeStatusError
+	}
+
 	if node, ok := f.nodes[endpoint]; ok {
 		return node, nil
 	}
@@ -180,6 +189,10 @@ func (f *fakeApplier) MachineState(_ context.Context, _ string) (MachineState, e
 // the containerd instance it installs from, writes it to its install partition, and keeps running,
 // because the install itself does not boot the image it wrote.
 func (f *fakeApplier) Upgrade(_ context.Context, _ string, image string) error {
+	if f.upgradeGate != nil {
+		<-f.upgradeGate
+	}
+
 	f.pulls = append(f.pulls, image)
 
 	if f.pullError != nil {
@@ -212,6 +225,22 @@ func (f *fakeApplier) bootNode() {
 	}
 
 	f.stage = machineruntime.MachineStageRunning
+}
+
+// finishInstalls waits until the installs the handler runs outside its hook requests ended.
+func finishInstalls(handler *Handler) {
+	handler.installsMu.Lock()
+
+	jobs := make([]*installJob, 0, len(handler.installs))
+	for _, job := range handler.installs {
+		jobs = append(jobs, job)
+	}
+
+	handler.installsMu.Unlock()
+
+	for _, job := range jobs {
+		<-job.done
+	}
 }
 
 // talosImageOfInstaller is the image a node runs after it installed an installer.
@@ -1408,6 +1437,9 @@ func TestUpdateMachineInstallsTheInstallerOfTheMachineConfiguration(t *testing.T
 	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the node has to boot the Talos image it installed")
 	g.Expect(applier.applyRuns).To(Equal(1), "the machine configuration naming the installer is applied without a reboot")
+
+	finishInstalls(handler)
+
 	g.Expect(applier.upgrades).To(Equal([]string{"factory.talos.dev/installer/aaaaaaaa:v1.14.5"}))
 
 	second := &runtimehooksv1.UpdateMachineResponse{}
@@ -1415,8 +1447,15 @@ func TestUpdateMachineInstallsTheInstallerOfTheMachineConfiguration(t *testing.T
 
 	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(second.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
-	g.Expect(applier.upgrades).To(HaveLen(1), "a node that is already installing its installer is not upgraded again")
-	g.Expect(applier.applyRuns).To(Equal(1))
+	g.Expect(applier.reboots).To(Equal(1), "the node boots the installer it installed")
+
+	rebooting := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, rebooting)
+
+	g.Expect(rebooting.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(rebooting.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(applier.upgrades).To(HaveLen(1), "a node that is already booting its installer is not upgraded again")
+	g.Expect(applier.applyRuns).To(Equal(2))
 
 	applier.bootNode()
 
@@ -1450,15 +1489,25 @@ func TestUpdateMachineRebootsTheNodeAfterTheInstallFinished(t *testing.T) {
 
 	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(first.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
-	g.Expect(applier.upgrades).To(HaveLen(1))
-	g.Expect(applier.reboots).To(Equal(1), "the node boots the image it installed")
+	g.Expect(applier.reboots).To(BeZero(), "the install has not finished")
+
+	finishInstalls(handler)
 
 	second := &runtimehooksv1.UpdateMachineResponse{}
 	handler.UpdateMachine(context.Background(), request, second)
 
 	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
-	g.Expect(second.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "a rebooting node is not upgraded again")
+	g.Expect(second.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
 	g.Expect(applier.upgrades).To(HaveLen(1))
+	g.Expect(applier.reboots).To(Equal(1), "the node boots the image it installed")
+
+	third := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, third)
+
+	g.Expect(third.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(third.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "a rebooting node is not upgraded again")
+	g.Expect(applier.upgrades).To(HaveLen(1))
+	g.Expect(applier.reboots).To(Equal(1))
 }
 
 // TestUpdateMachineWaitsForANodeThatDoesNotAnswer checks that a node that does not report its Talos
@@ -1531,6 +1580,13 @@ func TestUpdateMachineFailsWhenTheNodeReportsTheUpgradeFailed(t *testing.T) {
 		},
 	}
 
+	started := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, started)
+
+	g.Expect(started.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+
+	finishInstalls(handler)
+
 	resp := &runtimehooksv1.UpdateMachineResponse{}
 	handler.UpdateMachine(context.Background(), request, resp)
 
@@ -1559,6 +1615,13 @@ func TestUpdateMachineFailsWhenTheInstallerPullFails(t *testing.T) {
 			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
 		},
 	}
+
+	started := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, started)
+
+	g.Expect(started.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+
+	finishInstalls(handler)
 
 	resp := &runtimehooksv1.UpdateMachineResponse{}
 	handler.UpdateMachine(context.Background(), request, resp)
@@ -1589,28 +1652,32 @@ func TestUpdateMachineDoesNotRebootAgainWithoutASuccessfulInstall(t *testing.T) 
 
 	first := &runtimehooksv1.UpdateMachineResponse{}
 	handler.UpdateMachine(context.Background(), request, first)
+	finishInstalls(handler)
+	handler.UpdateMachine(context.Background(), request, first)
 
 	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(applier.reboots).To(Equal(1), "the node boots the installer the install wrote")
 
 	// The node came back up running the Talos image it ran before, and the pull of the installer
-	// fails, so the second call has no finished install to reboot for.
+	// fails, so the next calls have no finished install to reboot for.
 	applier.stage = machineruntime.MachineStageRunning
 	applier.pullError = errors.New("the node does not answer the image pull")
 
 	second := &runtimehooksv1.UpdateMachineResponse{}
 	handler.UpdateMachine(context.Background(), request, second)
+	finishInstalls(handler)
+	handler.UpdateMachine(context.Background(), request, second)
 
 	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
-	g.Expect(applier.pulls).To(HaveLen(2), "the hook pulled the installer again on the second call")
-	g.Expect(applier.upgrades).To(HaveLen(1), "the second call installed nothing")
+	g.Expect(applier.pulls).To(HaveLen(2), "the hook pulled the installer again after the reboot")
+	g.Expect(applier.upgrades).To(HaveLen(1), "the second install installed nothing")
 	g.Expect(applier.reboots).To(Equal(1), "a node that still runs the old image is rebooted only after a finished install")
 }
 
-// TestUpdateMachineDrainsTheNodeBeforeItReboots checks that the hook does not boot a node whose
-// workload still runs on it: while the drain reports pods left on the node, the update stays in
-// progress with RetryAfterSeconds and the node is not rebooted. Once the pods have moved, the next
-// call boots the node.
+// TestUpdateMachineDrainsTheNodeBeforeItReboots checks that the hook does not install the installer
+// on, nor boot, a node whose workload still runs on it: while the drain reports pods left on the
+// node, the update stays in progress with RetryAfterSeconds. Once the pods have moved, the install
+// starts, and the node boots once it finished.
 func TestUpdateMachineDrainsTheNodeBeforeItReboots(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1637,7 +1704,8 @@ func TestUpdateMachineDrainsTheNodeBeforeItReboots(t *testing.T) {
 	g.Expect(drainer.drainRuns).To(Equal(1))
 	g.Expect(drainer.kubeconfigs[0]).To(Equal([]byte("kubeconfig-of-test-cluster")), "the drain uses the kubeconfig of the workload cluster")
 	g.Expect(drainer.addresses).To(Equal([]clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.1"}}))
-	g.Expect(applier.upgrades).To(HaveLen(1), "the installer is written to the install partition before the node is drained")
+	finishInstalls(handler)
+	g.Expect(applier.pulls).To(BeEmpty(), "nothing is installed while the node is draining")
 	g.Expect(applier.reboots).To(BeZero(), "a node whose workload has not moved is not rebooted")
 
 	drainer.drained = true
@@ -1646,7 +1714,17 @@ func TestUpdateMachineDrainsTheNodeBeforeItReboots(t *testing.T) {
 	handler.UpdateMachine(context.Background(), request, second)
 
 	g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(second.Message).To(ContainSubstring("installing"))
 	g.Expect(drainer.drainRuns).To(Equal(2))
+
+	finishInstalls(handler)
+
+	g.Expect(applier.upgrades).To(HaveLen(1))
+
+	third := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, third)
+
+	g.Expect(third.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(applier.reboots).To(Equal(1), "the node boots the installer only after its workload left it")
 }
 
@@ -1670,6 +1748,8 @@ func TestUpdateMachineUncordonsTheNodeThatBootedTheInstaller(t *testing.T) {
 	}
 
 	first := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, first)
+	finishInstalls(handler)
 	handler.UpdateMachine(context.Background(), request, first)
 
 	g.Expect(applier.reboots).To(Equal(1))
@@ -1710,6 +1790,8 @@ func TestUpdateMachineFailsWhenTheDrainFails(t *testing.T) {
 
 	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
 	g.Expect(resp.Message).To(ContainSubstring("draining machine \"control-plane-1\" before it boots its Talos installer"))
+	finishInstalls(handler)
+	g.Expect(applier.pulls).To(BeEmpty(), "nothing is installed on a node that could not be drained")
 	g.Expect(applier.reboots).To(BeZero())
 }
 

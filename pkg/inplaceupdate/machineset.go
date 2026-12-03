@@ -32,6 +32,7 @@ func (h *Handler) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
 	if err := h.canUpdateMachineSet(ctx, req, resp); err != nil {
+		h.log.Info("the CanUpdateMachineSet hook failed", "machineSet", req.Current.MachineSet.Name, "error", err.Error())
 		resp.Status = runtimehooksv1.ResponseStatusFailure
 		resp.Message = err.Error()
 	}

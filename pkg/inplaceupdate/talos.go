@@ -3,7 +3,7 @@
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 // Talking to the Talos API of one machine. An applier is built per hook request from the
-// talosconfig of the machine's cluster, so no applier outlives a request.
+// talosconfig of the machine's cluster; only the install of a Talos installer outlives the request.
 package inplaceupdate
 
 import (

@@ -82,6 +82,10 @@ type Handler struct {
 	// synced, so an idempotent sync is not repeated.
 	manifestsSynced   map[string]bool
 	manifestsSyncedMu sync.Mutex
+
+	// installs are the running installs of a Talos installer, by installKey.
+	installs   map[string]*installJob
+	installsMu sync.Mutex
 }
 
 // NewHandler builds the in-place update hooks for the machines of the clusters the manager
@@ -112,6 +116,7 @@ func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration,
 		newApplier:      applierFor,
 		talosEndpoint:   talosEndpoint,
 		manifestsSynced: map[string]bool{},
+		installs:        map[string]*installJob{},
 	}
 }
 
@@ -133,6 +138,7 @@ func (h *Handler) CanUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
 	if err := h.canUpdateMachine(ctx, req, resp); err != nil {
+		h.log.Info("the CanUpdateMachine hook failed", "machine", req.Current.Machine.Name, "error", err.Error())
 		resp.Status = runtimehooksv1.ResponseStatusFailure
 		resp.Message = err.Error()
 	}
@@ -263,6 +269,7 @@ func (h *Handler) UpdateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
 	if err := h.updateMachine(ctx, req, resp); err != nil {
+		h.log.Info("the UpdateMachine hook failed", "machine", req.Desired.Machine.Name, "error", err.Error())
 		resp.Status = runtimehooksv1.ResponseStatusFailure
 		resp.Message = err.Error()
 	}
@@ -303,6 +310,15 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 
 	status, err := applier.NodeStatus(ctx, endpoint)
 	if err != nil {
+		// A node booting the installer it installed cannot be reached for a while.
+		if installer, installerErr := installerImage(config); installerErr == nil && installer != "" && nodeUnreachable(err) {
+			h.log.Info("the machine does not answer while its installer update is in progress", "machine", machine, "endpoint", endpoint, "error", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+			resp.Message = fmt.Sprintf("machine %q is booting the Talos installer of its machine configuration", machine)
+
+			return nil
+		}
+
 		return err
 	}
 
@@ -434,13 +450,39 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 	}
 
 	if upgrading {
-		if err := applier.Upgrade(ctx, endpoint, installer); err != nil {
+		// Talos boots the installer it installs only when the node reboots, and it neither cordons
+		// nor drains a node it reboots, so the hook moves the workload of the node off it before the
+		// install starts: a reboot would otherwise stop the pods of the node without scheduling them
+		// on its peers.
+		drained, err := h.drainNode(ctx, req.Desired.Machine)
+		if err != nil {
+			return errors.Wrapf(err, "draining machine %q before it boots its Talos installer", machine)
+		}
+
+		if !drained {
+			h.log.Info("the machine is still draining before it boots its Talos installer", "machine", machine, "endpoint", endpoint, "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+			resp.Message = fmt.Sprintf("machine %q is draining before it boots the Talos installer of its machine configuration", machine)
+
+			return nil
+		}
+
+		installed, err := h.install(applier, req.Desired.Machine, endpoint, installer)
+		if err != nil && !installInProgress(err) {
 			return errors.Wrapf(err, "installing the Talos image machine %q names", machine)
 		}
 
-		// The install RPC writes the installer to the install partition without booting it, so the
-		// hook reboots the node itself, and only when the node is neither already booting the
-		// installer it installed nor unreachable, where a reboot boots the image it already runs.
+		if err != nil || !installed {
+			h.log.Info("the machine is installing the Talos installer of its machine configuration", "machine", machine, "endpoint", endpoint, "installer", installer, "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+			resp.Message = fmt.Sprintf("machine %q is installing the Talos installer of its machine configuration", machine)
+
+			return nil
+		}
+
+		// The install writes the installer to the install partition without booting it, so the hook
+		// reboots the node itself, and only when the node is neither already booting the installer
+		// it installed nor unreachable, where a reboot boots the image it already runs.
 		state, err := applier.MachineState(ctx, endpoint)
 		if err != nil {
 			h.log.Info("the machine does not answer after the Talos install it finished", "machine", machine, "endpoint", endpoint, "error", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
@@ -451,23 +493,6 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		}
 
 		if !state.Upgrading() {
-			// Talos boots the installer it wrote to the install partition only when the node reboots,
-			// and it neither cordons nor drains a node it reboots, so the hook moves the workload of
-			// the node off it first: a reboot would otherwise stop the pods of the node without
-			// scheduling them on its peers.
-			drained, err := h.drainNode(ctx, req.Desired.Machine)
-			if err != nil {
-				return errors.Wrapf(err, "draining machine %q before it boots its Talos installer", machine)
-			}
-
-			if !drained {
-				h.log.Info("the machine is still draining before it boots its Talos installer", "machine", machine, "endpoint", endpoint, "retryAfterSeconds", DefaultRetryAfterSeconds)
-				resp.RetryAfterSeconds = DefaultRetryAfterSeconds
-				resp.Message = fmt.Sprintf("machine %q is draining before it boots the Talos installer of its machine configuration", machine)
-
-				return nil
-			}
-
 			if err := applier.Reboot(ctx, endpoint); err != nil {
 				return errors.Wrapf(err, "rebooting machine %q after the Talos upgrade", machine)
 			}

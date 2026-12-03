@@ -160,7 +160,7 @@ func TestUpdateMachineDoesNotHoldAStartedUpdate(t *testing.T) {
 		first := &runtimehooksv1.UpdateMachineResponse{}
 		handler.UpdateMachine(context.Background(), request, first)
 
-		g.Expect(applier.upgrades).To(HaveLen(1))
+		g.Expect(applier.applyRuns).To(Equal(1))
 		g.Expect(applier.reboots).To(BeZero())
 
 		metadata.annotations[healthGateHook] = ""
@@ -171,6 +171,15 @@ func TestUpdateMachineDoesNotHoldAStartedUpdate(t *testing.T) {
 
 		g.Expect(second.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 		g.Expect(second.Message).NotTo(ContainSubstring(healthGateHook))
+
+		finishInstalls(handler)
+
+		third := &runtimehooksv1.UpdateMachineResponse{}
+		handler.UpdateMachine(context.Background(), request, third)
+
+		g.Expect(third.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+		g.Expect(third.Message).NotTo(ContainSubstring(healthGateHook))
+		g.Expect(applier.upgrades).To(HaveLen(1))
 		g.Expect(applier.reboots).To(Equal(1), "the node boots the installer it has the machine configuration of")
 	})
 }
