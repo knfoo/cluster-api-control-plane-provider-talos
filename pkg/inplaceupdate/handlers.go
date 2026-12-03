@@ -409,6 +409,26 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 		return fmt.Errorf("Talos needs a reboot to apply the machine configuration of machine %q: %s", machine, dryRun.Details)
 	}
 
+	hooks, err := h.preUpdateHooks(ctx, req.Desired.Machine)
+	if err != nil {
+		return err
+	}
+
+	if len(hooks) > 0 {
+		started, err := updateStarted(ctx, applier, endpoint, config, status, target, staged, upgrading)
+		if err != nil {
+			return err
+		}
+
+		if !started {
+			h.log.Info("the in-place update of the machine is held by its pre-update hooks", "machine", machine, "hooks", hooks, "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+			resp.Message = fmt.Sprintf("the in-place update of machine %q is held by its annotations %s", machine, strings.Join(hooks, ", "))
+
+			return nil
+		}
+	}
+
 	if err := applier.Apply(ctx, endpoint, config); err != nil {
 		return err
 	}
@@ -768,7 +788,7 @@ func (h *Handler) planInPlaceUpdate(
 			return inPlacePlan{reason: decision.Reason}, nil
 		}
 
-		// The node installs the Talos image its machine configuration names without booting again, so
+		// The node installs the Talos image its machine configuration names and reboots into it, so
 		// the DryRun that decides the change is run without the installer: it answers for every other
 		// part of the configuration.
 		currentInstaller, err := installerImage(currentConfig)

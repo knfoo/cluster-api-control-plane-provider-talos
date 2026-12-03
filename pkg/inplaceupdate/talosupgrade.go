@@ -38,7 +38,8 @@ type installer struct {
 
 // upgrade is the decision about a machine configuration that changes the installer of a node.
 type upgrade struct {
-	// InPlace is true when the node installs the desired image without booting again.
+	// InPlace is true when the node installs the desired image and boots it on the host and the
+	// disks it has.
 	InPlace bool
 
 	Reason string

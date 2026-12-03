@@ -229,3 +229,33 @@ See `config/samples` for complete examples.
 
 Note that specifying the full config above removes the ability for our control plane provider to generate a talosconfig for use.
 As such, you should keep track of the talosconfig that's generated when running `talosctl config generate`.
+
+### In-place updates
+
+With the Cluster API `InPlaceUpdates` feature gate enabled (`--feature-gates=InPlaceUpdates=true`, `EXP_IN_PLACE_UPDATES=true` with clusterctl), CACPPT serves the `CanUpdateMachine`, `CanUpdateMachineSet` and `UpdateMachine` hooks on `--runtime-extension-port` (9444 by default).
+Cluster API calls them once they are registered with an `ExtensionConfig`; `config/extension/extensionconfig.yaml` is a sample.
+Its `namespaceSelector` limits the hooks to the namespaces labeled `talos-in-place-update: enabled`, so the Machines of other namespaces keep rolling out.
+With the gate disabled, every change rolls out.
+
+These changes are applied to the existing Machine:
+
+- a machine configuration change Talos applies with mode `NO_REBOOT` after a dry run;
+- a Kubernetes version change to the next minor or a patch version, applied to the Kubernetes components of a node one at a time;
+- a change of the installer image (`machine.install.image`) to a newer patch of the Talos minor version the node runs, or to another Image Factory schematic of the same version: the node installs the image and reboots into it, keeping its host and its disks, and it is drained before the reboot and uncordoned after it.
+
+Any other change, such as a change of the Talos minor version, a change that needs a reboot or a change of the infrastructure machine, rolls the Machine out.
+An infrastructure machine field the infrastructure provider reads only when it provisions a host, such as `spec.image` of a Metal3 `Metal3Machine`, does not roll the Machine out: it is updated together with an in-place update.
+
+An in-place update of a Machine can be held by another controller, a health gate or a maintenance window for example.
+While the Machine has an annotation whose name starts with `pre-update.hook.controlplane.cluster.x-k8s.io/`, `UpdateMachine` does not start an update of it and reports the update in progress, naming the annotations that hold it:
+
+```yaml
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Machine
+metadata:
+  annotations:
+    pre-update.hook.controlplane.cluster.x-k8s.io/maintenance-window: ""
+```
+
+An update the node already started (a machine configuration applied, a Kubernetes component or a Talos upgrade under way) is not held.
+For a cluster with a ClusterClass topology, a Kubernetes version upgrade can also be held with the `BeforeControlPlaneUpgrade` and `BeforeWorkersUpgrade` lifecycle hooks of Cluster API.

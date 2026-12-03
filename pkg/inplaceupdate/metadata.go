@@ -52,6 +52,14 @@ type ControlPlaneMachineReader interface {
 	ControlPlaneMachines(ctx context.Context, namespace, clusterName string) ([]clusterv1.Machine, error)
 }
 
+// MachineReader reads the Machine as it is stored in the management cluster. It is an optional
+// capability of a MetadataReader: the hooks read the annotations other controllers set on the
+// Machine from it.
+type MachineReader interface {
+	// Machine returns the Machine of the given namespace and name.
+	Machine(ctx context.Context, namespace, name string) (*clusterv1.Machine, error)
+}
+
 // MachineSetMachineReader lists the Machines Cluster API currently assigns to a machine set. It is
 // an optional capability of a MetadataReader: a CanUpdateMachineSet request carries no Machine
 // objects, so the hook reads the management cluster to find a live Machine it can DryRun against.
@@ -92,6 +100,16 @@ func (r *kubeMetadataReader) MachineAddresses(ctx context.Context, namespace, na
 	}
 
 	return machine.Status.Addresses, nil
+}
+
+func (r *kubeMetadataReader) Machine(ctx context.Context, namespace, name string) (*clusterv1.Machine, error) {
+	machine := &clusterv1.Machine{}
+
+	if err := r.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, machine); err != nil {
+		return nil, errors.Wrapf(err, "reading the Machine %q of namespace %q", name, namespace)
+	}
+
+	return machine, nil
 }
 
 func (r *kubeMetadataReader) ControlPlaneMachines(ctx context.Context, namespace, clusterName string) ([]clusterv1.Machine, error) {
