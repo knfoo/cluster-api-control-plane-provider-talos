@@ -6,8 +6,9 @@
 // MachineDeployment.
 //
 // Cluster API applies the returned patches to the current objects and compares current and desired
-// specs. Only a TalosConfigTemplate spec and the MachineSet Kubernetes version can be patched:
-// everything else, an infrastructure machine template, a Talos version or a change Talos applies only
+// specs. Only a TalosConfigTemplate spec, the MachineSet Kubernetes version and the provisioning-only
+// fields of an infrastructure machine template can be patched: everything else, any other change of
+// the infrastructure machine template, a Talos version or a change Talos applies only
 // after a reboot, gets no patch, so Cluster API rolls the MachineSet out.
 //
 // The request carries no Machine objects, so the machine configuration is rendered for the live
@@ -50,13 +51,19 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	current := req.Current.MachineSet.Spec.Template.Spec
 	desired := req.Desired.MachineSet.Spec.Template.Spec
 
-	if current.InfrastructureRef != desired.InfrastructureRef {
+	// A rollout rotates the name of the infrastructure machine template; Cluster API compares the
+	// template specs only.
+	if current.InfrastructureRef.APIGroup != desired.InfrastructureRef.APIGroup || current.InfrastructureRef.Kind != desired.InfrastructureRef.Kind {
 		return refuse("the infrastructure machine template of the machine set changes")
 	}
 
-	// The hook never patches an infrastructure machine template, so a change of one is a rollout.
-	if !equalJSON(infraSpec(req.Current.InfrastructureMachineTemplate), infraSpec(req.Desired.InfrastructureMachineTemplate)) {
-		return refuse("the infrastructure machine template spec changes")
+	infrastructure, reason, err := infrastructurePatch(req.Current.InfrastructureMachineTemplate, req.Desired.InfrastructureMachineTemplate)
+	if err != nil {
+		return err
+	}
+
+	if reason != "" {
+		return refuse(reason)
 	}
 
 	if !current.Bootstrap.ConfigRef.IsDefined() || !desired.Bootstrap.ConfigRef.IsDefined() {
@@ -97,7 +104,7 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 			return refuse(plan.reason)
 		}
 
-		return patchMachineSet(h, req, resp, len(plan.ops), plan.versionChange)
+		return patchMachineSet(h, req, resp, len(plan.ops), plan.versionChange, infrastructure)
 	}
 
 	operations, versionChange := 0, false
@@ -144,7 +151,7 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		versionChange = plan.versionChange
 	}
 
-	return patchMachineSet(h, req, resp, operations, versionChange)
+	return patchMachineSet(h, req, resp, operations, versionChange, infrastructure)
 }
 
 // machineSetMachines reads the live Machines of the machine set. Without a reader for them the
@@ -174,7 +181,7 @@ func (h *Handler) machineSetMachines(ctx context.Context, req *runtimehooksv1.Ca
 // patchMachineSet patches the TalosConfigTemplate carrying the machine configuration and the
 // Kubernetes version of the MachineSet template. A machine set with a Machine that never approved the
 // configuration gets no patch at all.
-func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse, operations int, versionChange bool) error {
+func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse, operations int, versionChange bool, infrastructure []byte) error {
 	if operations > 0 {
 		patch, err := configPatch(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
 		if err != nil {
@@ -196,6 +203,13 @@ func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest,
 		resp.MachineSetPatch = runtimehooksv1.Patch{
 			PatchType: runtimehooksv1.JSONPatchType,
 			Patch:     patch,
+		}
+	}
+
+	if len(infrastructure) > 0 {
+		resp.InfrastructureMachineTemplatePatch = runtimehooksv1.Patch{
+			PatchType: runtimehooksv1.JSONPatchType,
+			Patch:     infrastructure,
 		}
 	}
 

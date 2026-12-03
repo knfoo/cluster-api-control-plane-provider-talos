@@ -159,8 +159,13 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 	// Machine.Spec.Bootstrap is not compared: the Machine controller writes spec.bootstrap from the
 	// bootstrap config status, so it differs for every control-plane Machine. Cluster API zeroes the
 	// bootstrap spec before comparing Machine specs.
-	if !equalJSON(infraSpec(req.Current.InfrastructureMachine), infraSpec(req.Desired.InfrastructureMachine)) {
-		return refuse("the infrastructure machine spec changes")
+	infrastructure, infrastructureReason, err := infrastructurePatch(req.Current.InfrastructureMachine, req.Desired.InfrastructureMachine)
+	if err != nil {
+		return err
+	}
+
+	if infrastructureReason != "" {
+		return refuse(infrastructureReason)
 	}
 
 	ctx, cancel := h.requestContext(ctx)
@@ -233,6 +238,13 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		resp.BootstrapConfigPatch = runtimehooksv1.Patch{
 			PatchType: runtimehooksv1.JSONPatchType,
 			Patch:     patch,
+		}
+	}
+
+	if len(infrastructure) > 0 {
+		resp.InfrastructureMachinePatch = runtimehooksv1.Patch{
+			PatchType: runtimehooksv1.JSONPatchType,
+			Patch:     infrastructure,
 		}
 	}
 

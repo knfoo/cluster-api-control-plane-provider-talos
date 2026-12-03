@@ -129,22 +129,26 @@ func configPatch(current, desired runtime.RawExtension) ([]byte, error) {
 	return objectPatch(path, currentSpec, desiredSpec)
 }
 
-// infraSpec returns the spec of an infrastructure machine object.
-func infraSpec(raw runtime.RawExtension) any {
+// infrastructureObject decodes an infrastructure machine or machine template object of a hook
+// request.
+func infrastructureObject(raw runtime.RawExtension) (unstructured.Unstructured, error) {
 	data := raw.Raw
 
 	if data == nil && raw.Object != nil {
-		data, _ = json.Marshal(raw.Object)
+		var err error
+
+		data, err = json.Marshal(raw.Object)
+		if err != nil {
+			return unstructured.Unstructured{}, errors.WithStack(err)
+		}
 	}
 
-	if len(data) == 0 {
-		return nil
+	object := map[string]any{}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &object); err != nil {
+			return unstructured.Unstructured{}, errors.Wrap(err, "decoding the infrastructure object of the request")
+		}
 	}
 
-	var object map[string]any
-	if err := json.Unmarshal(data, &object); err != nil {
-		return nil
-	}
-
-	return object["spec"]
+	return unstructured.Unstructured{Object: object}, nil
 }
