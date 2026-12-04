@@ -541,6 +541,21 @@ cluster:
 `
 }
 
+// unattendedInstallerConfig is baseConfig with the Image Factory installer named the way Talos 1.14
+// also names it: in an UnattendedInstallConfig document instead of a machine install block.
+func unattendedInstallerConfig(schematic, version string, wipe bool) string {
+	return baseConfig + `---
+apiVersion: v1alpha1
+kind: UnattendedInstallConfig
+installer:
+  image: factory.talos.dev/installer/` + schematic + `:` + version + `
+provisioning:
+  diskSelector:
+    match: disk.transport == "nvme"
+  wipe: ` + fmt.Sprint(wipe) + `
+`
+}
+
 // installDiskConfig changes the machine install image and the disk Talos installs it to.
 const installDiskConfig = `version: v1alpha1
 machine:
@@ -2281,6 +2296,18 @@ func TestCanUpdateMachineInPlaceForATalosInstallerUpgrade(t *testing.T) {
 			desired: installerConfig("bbbbbbbb", "v1.14.4"),
 			keeps:   "factory.talos.dev/installer/aaaaaaaa:v1.14.4",
 		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: unattendedInstallerConfig("aaaaaaaa", "v1.14.4", true),
+			desired: unattendedInstallerConfig("aaaaaaaa", "v1.14.5", true),
+			keeps:   "factory.talos.dev/installer/aaaaaaaa:v1.14.4",
+		},
+		{
+			node:    TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"},
+			current: installerConfig("aaaaaaaa", "v1.14.4"),
+			desired: unattendedInstallerConfig("aaaaaaaa", "v1.14.5", true),
+			keeps:   "factory.talos.dev/installer/aaaaaaaa:v1.14.4",
+		},
 	} {
 		applier := newFakeApplier()
 		applier.image = test.node
@@ -2468,4 +2495,57 @@ func TestUpdateMachineAppliesAnInstallSettingsChangeWithoutARebootOrInstall(t *t
 	g.Expect(done.RetryAfterSeconds).To(BeZero(), "the node runs the configuration")
 	g.Expect(applier.upgrades).To(BeEmpty(), "nothing is installed for the install settings")
 	g.Expect(applier.reboots).To(BeZero(), "the node is not rebooted for the install settings")
+}
+
+// TestCanUpdateMachineInPlaceForAnUnattendedInstallProvisioningChange checks that a change of the
+// provisioning of an UnattendedInstallConfig that keeps its installer is left to the DryRun of the
+// node, like the machine install settings.
+func TestCanUpdateMachineInPlaceForAnUnattendedInstallProvisioningChange(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(),
+		canUpdateRequest(talosConfig("talosconfig-1", unattendedInstallerConfig("aaaaaaaa", "v1.14.4", true)), talosConfig("talosconfig-1", unattendedInstallerConfig("aaaaaaaa", "v1.14.4", false)), "talos-image", "v1.33.1", "v1.33.1"),
+		resp,
+	)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty(), "the provisioning is patched in place")
+	g.Expect(applier.dryRunRuns).To(Equal(1), "the DryRun of the node decides the provisioning")
+	g.Expect(applier.dryRunConfigs[0]).To(ContainSubstring("wipe: false"))
+}
+
+// TestUpdateMachineInstallsTheInstallerOfAnUnattendedInstallConfig checks that the node installs
+// the installer an UnattendedInstallConfig names, and that the DryRun before it keeps the
+// provisioning of that document without the installer.
+func TestUpdateMachineInstallsTheInstallerOfAnUnattendedInstallConfig(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+	handler := fakeHandler(applier, clusterMetadata())
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", unattendedInstallerConfig("aaaaaaaa", "v1.14.5", true)),
+		},
+	}
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), resp.Message)
+	g.Expect(resp.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)), "the node has to boot the Talos image it installed")
+	g.Expect(applier.dryRunConfigs[0]).NotTo(ContainSubstring("v1.14.5"), "the DryRun runs without the installer the node installs")
+	g.Expect(applier.dryRunConfigs[0]).To(ContainSubstring("wipe: true"), "the DryRun keeps the provisioning")
+
+	finishInstalls(handler)
+
+	g.Expect(applier.upgrades).To(Equal([]string{"factory.talos.dev/installer/aaaaaaaa:v1.14.5"}))
 }

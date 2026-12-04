@@ -182,3 +182,41 @@ machine:
 	g.Expect(string(removed)).NotTo(ContainSubstring("image:"))
 	g.Expect(string(removed)).To(ContainSubstring("disk: /dev/sda"))
 }
+
+// TestInstallerOfAnUnattendedInstallConfig checks that the installer of an UnattendedInstallConfig is
+// read, swapped and removed without touching the provisioning of the document.
+func TestInstallerOfAnUnattendedInstallConfig(t *testing.T) {
+	g := NewWithT(t)
+
+	config := []byte(`version: v1alpha1
+machine:
+  network:
+    hostname: control-plane-1
+---
+apiVersion: v1alpha1
+kind: UnattendedInstallConfig
+installer:
+  image: factory.talos.dev/installer/aaaaaaaa:v1.14.5
+provisioning:
+  diskSelector:
+    match: disk.transport == "nvme"
+  wipe: true
+`)
+
+	image, err := installerImage(config)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(image).To(Equal("factory.talos.dev/installer/aaaaaaaa:v1.14.5"))
+
+	swapped, err := withInstaller(config, "factory.talos.dev/installer/aaaaaaaa:v1.14.4")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(string(swapped)).To(ContainSubstring("image: factory.talos.dev/installer/aaaaaaaa:v1.14.4"))
+	g.Expect(string(swapped)).To(ContainSubstring("wipe: true"))
+	g.Expect(string(swapped)).NotTo(ContainSubstring("install:"), "no machine install block beside the UnattendedInstallConfig")
+
+	removed, err := withInstaller(config, "")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(string(removed)).NotTo(ContainSubstring("image:"))
+	g.Expect(string(removed)).To(ContainSubstring("kind: UnattendedInstallConfig"))
+	g.Expect(string(removed)).To(ContainSubstring("wipe: true"))
+}
+

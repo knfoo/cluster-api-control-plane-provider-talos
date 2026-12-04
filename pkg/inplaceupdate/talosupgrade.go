@@ -16,6 +16,10 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// unattendedInstallConfigKind is the document Talos 1.14 also names the installer in. Talos rejects
+// a configuration that has it beside a machine install block.
+const unattendedInstallConfigKind = "UnattendedInstallConfig"
+
 // installerSegment names the Image Factory installer path segment; the schematic ID follows it.
 const installerSegment = "installer"
 
@@ -45,8 +49,8 @@ type upgrade struct {
 	Reason string
 }
 
-// installerImage reads the installer a rendered machine configuration names. A configuration
-// without a machine install image names no installer.
+// installerImage reads the installer a rendered machine configuration names, in its machine install
+// block or in its UnattendedInstallConfig. A configuration with neither names no installer.
 func installerImage(config []byte) (string, error) {
 	docs, err := documents(config)
 	if err != nil {
@@ -54,9 +58,9 @@ func installerImage(config []byte) (string, error) {
 	}
 
 	for _, doc := range docs {
-		image, found, err := unstructured.NestedString(doc, "machine", "install", "image")
+		image, found, err := unstructured.NestedString(doc, append(installerBlock(doc), "image")...)
 		if err != nil {
-			return "", errors.Wrapf(err, "reading the machine install image of a machine configuration document")
+			return "", errors.Wrapf(err, "reading the installer image of a machine configuration document")
 		}
 
 		if found {
@@ -65,6 +69,16 @@ func installerImage(config []byte) (string, error) {
 	}
 
 	return "", nil
+}
+
+// installerBlock is the path of the block that holds the installer image of a machine configuration
+// document: the installer of an UnattendedInstallConfig, the machine install block of any other.
+func installerBlock(doc map[string]any) []string {
+	if kind, _ := doc["kind"].(string); kind == unattendedInstallConfigKind {
+		return []string{"installer"}
+	}
+
+	return []string{"machine", "install"}
 }
 
 // parseInstaller splits an installer image reference into its repository, the Image Factory
@@ -152,8 +166,8 @@ func decideUpgrade(node TalosImage, desired installer) upgrade {
 	return upgrade{Running: true, Reason: "the Talos installer does not change"}
 }
 
-// unsetBlock is true when a machine install block sets nothing. Talos writes the optional settings
-// of the install block that are left empty as null, so a key with no value sets nothing.
+// unsetBlock is true when an installer block sets nothing. Talos writes the optional settings
+// of a block that are left empty as null, so a key with no value sets nothing.
 func unsetBlock(install map[string]any) bool {
 	for _, value := range install {
 		if value != nil {
@@ -172,10 +186,9 @@ func nodeRunsInstaller(node TalosImage, reference string) bool {
 	return desired.Version != "" && desired.Version == node.Version && desired.Schematic == node.Schematic
 }
 
-// withInstaller is a machine configuration whose machine install image is the one the node runs,
-// so a DryRun judges the parts of a change Talos applies live without the installer the node is
-// about to install. An empty reference removes the image, and the install block once it sets
-// nothing else.
+// withInstaller is a machine configuration whose installer image is the one the node runs, so a
+// DryRun judges the parts of a change Talos applies live without the installer the node is about to
+// install. An empty reference removes the image, and its block once that sets nothing else.
 func withInstaller(config []byte, reference string) ([]byte, error) {
 	docs, err := documents(config)
 	if err != nil {
@@ -183,33 +196,35 @@ func withInstaller(config []byte, reference string) ([]byte, error) {
 	}
 
 	for _, doc := range docs {
-		install, found, err := unstructured.NestedMap(doc, "machine", "install")
+		path := installerBlock(doc)
+
+		block, found, err := unstructured.NestedMap(doc, path...)
 		if err != nil {
-			return nil, errors.Wrapf(err, "reading the machine install of a machine configuration document")
+			return nil, errors.Wrapf(err, "reading the installer of a machine configuration document")
 		}
 
-		if !found || install["image"] == nil {
+		if !found || block["image"] == nil {
 			continue
 		}
 
 		if reference == "" {
-			delete(install, "image")
+			delete(block, "image")
 
-			if unsetBlock(install) {
-				unstructured.RemoveNestedField(doc, "machine", "install")
+			if unsetBlock(block) {
+				unstructured.RemoveNestedField(doc, path...)
 
 				continue
 			}
 
-			if err := unstructured.SetNestedMap(doc, install, "machine", "install"); err != nil {
-				return nil, errors.Wrapf(err, "removing the machine install image of a machine configuration document")
+			if err := unstructured.SetNestedMap(doc, block, path...); err != nil {
+				return nil, errors.Wrapf(err, "removing the installer image of a machine configuration document")
 			}
 
 			continue
 		}
 
-		if err := unstructured.SetNestedField(doc, reference, "machine", "install", "image"); err != nil {
-			return nil, errors.Wrapf(err, "setting the machine install image of a machine configuration document")
+		if err := unstructured.SetNestedField(doc, reference, append(path, "image")...); err != nil {
+			return nil, errors.Wrapf(err, "setting the installer image of a machine configuration document")
 		}
 	}
 

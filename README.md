@@ -240,9 +240,9 @@ With the gate disabled, every change rolls out.
 These changes are applied to the existing Machine:
 
 - a machine configuration change Talos applies with mode `NO_REBOOT` after a dry run;
-- a change of the machine install settings other than the installer image, such as the install disk or `extraKernelArgs`: Talos reads them only when it installs, so the node takes them with mode `NO_REBOOT` and is not rebooted (on systemd-boot Talos ignores `extraKernelArgs`; the kernel arguments come from the Image Factory schematic of the installer);
+- a change of the machine install settings other than the installer image, such as the install disk or `extraKernelArgs`, or of the provisioning of an `UnattendedInstallConfig`: Talos reads them only when it installs, so the node takes them with mode `NO_REBOOT` and is not rebooted (on systemd-boot Talos ignores `extraKernelArgs`; the kernel arguments come from the Image Factory schematic of the installer);
 - a Kubernetes version change to the next minor or a patch version, applied to the Kubernetes components of a node one at a time;
-- a change of the installer image (`machine.install.image`) to a newer patch of the Talos minor version the node runs, or to another Image Factory schematic of the same version: the node installs the image and reboots into it, keeping its host and its disks, and it is drained before the reboot and uncordoned after it.
+- a change of the installer image (`machine.install.image`, or `installer.image` of the `UnattendedInstallConfig` that replaces the machine install block from Talos v1.14) to a newer patch of the Talos minor version the node runs, or to another Image Factory schematic of the same version: the node installs the image and reboots into it, keeping its host and its disks, and it is drained before the reboot and uncordoned after it.
 
 Any other change, such as a change of the Talos minor version, a change of the cluster identity (`cluster.id`, `cluster.secret`, `cluster.token`), a change the node's dry run says needs a reboot or a change of the infrastructure machine, rolls the Machine out.
 An infrastructure machine field the infrastructure provider reads only when it provisions a host, such as `spec.image` of a Metal3 `Metal3Machine`, does not roll the Machine out: it is updated together with an in-place update.
