@@ -544,3 +544,30 @@ func TestUpdateMachineKeepsTheUpdateInProgressWhenAPeerCannotBeRead(t *testing.T
 	g.Expect(done.RetryAfterSeconds).To(BeZero())
 	g.Expect(syncer.calls).To(Equal(1))
 }
+
+func TestWorkloadClusterConfigRaisesTheClientRateLimit(t *testing.T) {
+	g := NewWithT(t)
+
+	config, err := workloadClusterConfig([]byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: workload
+  cluster:
+    server: https://10.0.0.1:6443
+users:
+- name: admin
+  user:
+    token: secret
+contexts:
+- name: admin@workload
+  context:
+    cluster: workload
+    user: admin
+current-context: admin@workload
+`))
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// The sync of about 90 bootstrap objects must fit the 10s hook deadline.
+	g.Expect(config.QPS).To(BeNumerically(">=", 50))
+	g.Expect(config.Burst).To(BeNumerically(">=", 100))
+}

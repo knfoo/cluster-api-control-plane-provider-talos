@@ -42,6 +42,13 @@ const (
 	// manage in every Talos bootstrapped cluster.
 	kubeProxyNamespace     = "kube-system"
 	kubeProxyDaemonSetName = "kube-proxy"
+
+	// workloadClientQPS and workloadClientBurst replace client-go's 5/10 limit. The manifest sync
+	// dry-runs every bootstrap object inside the 10s UpdateMachine hook deadline, and a CNI from
+	// extraManifests is about 90 objects: at 5/s the limiter alone exceeds the deadline on every
+	// retry.
+	workloadClientQPS   = 50
+	workloadClientBurst = 100
 )
 
 // errManifestsNotReconciled reports manifests that were applied but are not reconciled yet. The sync
@@ -83,6 +90,9 @@ func workloadClusterConfig(kubeconfig []byte) (*rest.Config, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "building the client for the workload cluster")
 	}
+
+	config.QPS = workloadClientQPS
+	config.Burst = workloadClientBurst
 
 	return config, nil
 }
