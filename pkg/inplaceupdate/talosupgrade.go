@@ -16,9 +16,6 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// installerImageConfigPath is the machine configuration key naming the installer.
-const installerImageConfigPath = "/machine/install/image"
-
 // installerSegment names the Image Factory installer path segment; the schematic ID follows it.
 const installerSegment = "installer"
 
@@ -41,6 +38,9 @@ type upgrade struct {
 	// InPlace is true when the node installs the desired image and boots it on the host and the
 	// disks it has.
 	InPlace bool
+
+	// Running is true when the node already runs the installer, so there is nothing to install.
+	Running bool
 
 	Reason string
 }
@@ -149,54 +149,16 @@ func decideUpgrade(node TalosImage, desired installer) upgrade {
 		return upgrade{InPlace: true, Reason: fmt.Sprintf("the Talos installer changes from schematic %s to %s", node.Schematic, desired.Schematic)}
 	}
 
-	return upgrade{Reason: "the Talos installer does not change"}
+	return upgrade{Running: true, Reason: "the Talos installer does not change"}
 }
 
-// installerOnly is true when the only machine configuration change Talos cannot apply without a
-// reboot is the image of the machine install.
-func installerOnly(ops []jsonPatchOp) bool {
-	changedImage := false
-
-	for _, op := range ops {
-		for _, path := range rebootRequiredConfigPaths {
-			if op.Path != path && !strings.HasPrefix(op.Path, path+"/") {
-				continue
-			}
-
-			if op.Path == installerImageConfigPath {
-				changedImage = true
-
-				continue
-			}
-
-			// configDiff reports a machine install block the configuration did not have as one
-			// operation on machine/install.
-			install, ok := op.Value.(map[string]any)
-			if !ok || !installerOnlyBlock(install) {
-				return false
-			}
-
-			changedImage = true
+// unsetBlock is true when a machine install block sets nothing. Talos writes the optional settings
+// of the install block that are left empty as null, so a key with no value sets nothing.
+func unsetBlock(install map[string]any) bool {
+	for _, value := range install {
+		if value != nil {
+			return false
 		}
-	}
-
-	return changedImage
-}
-
-// installerOnlyBlock is true when a machine install block changes nothing but its image. Talos
-// writes the optional settings of the install block that are left empty as null, so a key with no
-// value is not a setting the node has to boot again for.
-func installerOnlyBlock(install map[string]any) bool {
-	if install["image"] == nil {
-		return false
-	}
-
-	for key, value := range install {
-		if key == "image" || value == nil {
-			continue
-		}
-
-		return false
 	}
 
 	return true
@@ -212,8 +174,8 @@ func nodeRunsInstaller(node TalosImage, reference string) bool {
 
 // withInstaller is a machine configuration whose machine install image is the one the node runs,
 // so a DryRun judges the parts of a change Talos applies live without the installer the node is
-// about to install. An empty reference removes a machine install block that changes nothing but the
-// image.
+// about to install. An empty reference removes the image, and the install block once it sets
+// nothing else.
 func withInstaller(config []byte, reference string) ([]byte, error) {
 	docs, err := documents(config)
 	if err != nil {
@@ -226,12 +188,22 @@ func withInstaller(config []byte, reference string) ([]byte, error) {
 			return nil, errors.Wrapf(err, "reading the machine install of a machine configuration document")
 		}
 
-		if !found || !installerOnlyBlock(install) {
+		if !found || install["image"] == nil {
 			continue
 		}
 
 		if reference == "" {
-			unstructured.RemoveNestedField(doc, "machine", "install")
+			delete(install, "image")
+
+			if unsetBlock(install) {
+				unstructured.RemoveNestedField(doc, "machine", "install")
+
+				continue
+			}
+
+			if err := unstructured.SetNestedMap(doc, install, "machine", "install"); err != nil {
+				return nil, errors.Wrapf(err, "removing the machine install image of a machine configuration document")
+			}
 
 			continue
 		}

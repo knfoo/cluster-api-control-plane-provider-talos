@@ -89,7 +89,7 @@ func TestDecideUpgrade(t *testing.T) {
 		{
 			installer: installer{Repository: "factory.talos.dev/installer", Schematic: "aaaaaaaa", Version: "v1.14.4"},
 			node:      node,
-			upgrade:   upgrade{InPlace: false, Reason: "the Talos installer does not change"},
+			upgrade:   upgrade{Running: true, Reason: "the Talos installer does not change"},
 		},
 		{
 			installer: installer{Repository: "factory.talos.dev/installer", Schematic: "aaaaaaaa", Version: "v1.14.5"},
@@ -124,7 +124,7 @@ func TestDecideUpgrade(t *testing.T) {
 		{
 			installer: installer{Repository: "ghcr.io/siderolabs/talos", Schematic: "", Version: "v1.14.4"},
 			node:      TalosImage{Version: "v1.14.4"},
-			upgrade:   upgrade{InPlace: false, Reason: "the Talos installer does not change"},
+			upgrade:   upgrade{Running: true, Reason: "the Talos installer does not change"},
 		},
 		{
 			installer: installer{Repository: "ghcr.io/siderolabs/talos", Schematic: "", Version: "v1.14.5"},
@@ -146,48 +146,6 @@ func TestDecideUpgrade(t *testing.T) {
 	}
 }
 
-// TestInstallerOnly tells an installer change from any other change Talos cannot apply without a
-// reboot.
-func TestInstallerOnly(t *testing.T) {
-	g := NewWithT(t)
-
-	g.Expect(installerOnly([]jsonPatchOp{{Op: "replace", Path: "/machine/install/image", Value: "factory.talos.dev/installer/aaaaaaaa:v1.14.5"}})).To(BeTrue())
-
-	g.Expect(installerOnly([]jsonPatchOp{
-		{Op: "replace", Path: "/machine/install/image", Value: "factory.talos.dev/installer/aaaaaaaa:v1.14.5"},
-		{Op: "replace", Path: "/machine/install/disk", Value: "/dev/sda"},
-	})).To(BeFalse(), "a change of the install disk is not an installer change")
-
-	g.Expect(installerOnly([]jsonPatchOp{
-		{Op: "replace", Path: "/machine/install", Value: map[string]any{}},
-	})).To(BeFalse(), "the whole machine install changes, not only its image")
-
-	g.Expect(installerOnly([]jsonPatchOp{
-		{Op: "replace", Path: "/machine/install/image", Value: "factory.talos.dev/installer/aaaaaaaa:v1.14.5"},
-		{Op: "replace", Path: "/cluster/token", Value: "new-token"},
-	})).To(BeFalse(), "the cluster token changes as well")
-
-	g.Expect(installerOnly([]jsonPatchOp{
-		{Op: "add", Path: "/machine/install", Value: map[string]any{
-			"image": "factory.talos.dev/nocloud-installer/aaaaaaaa:v1.14.7",
-			"wipe":  nil,
-		}},
-	})).To(BeTrue(), "Talos writes the optional settings of the install block that are empty as null")
-
-	g.Expect(installerOnly([]jsonPatchOp{
-		{Op: "add", Path: "/machine/install", Value: map[string]any{
-			"image": "factory.talos.dev/nocloud-installer/aaaaaaaa:v1.14.7",
-			"wipe":  true,
-		}},
-	})).To(BeFalse(), "the install block wipes the machine as well")
-
-	g.Expect(installerOnly([]jsonPatchOp{
-		{Op: "add", Path: "/machine/install", Value: map[string]any{"wipe": nil}},
-	})).To(BeFalse(), "the install block names no installer")
-
-	g.Expect(installerOnly([]jsonPatchOp{{Op: "replace", Path: "/machine/network/hostname", Value: "control-plane-2"}})).To(BeFalse())
-}
-
 // TestWithInstallerOfAGeneratedInstallBlock checks that withInstaller swaps the image of an install
 // block Talos rendered with null optional settings.
 func TestWithInstallerOfAGeneratedInstallBlock(t *testing.T) {
@@ -200,4 +158,27 @@ func TestWithInstallerOfAGeneratedInstallBlock(t *testing.T) {
 	g.Expect(string(out)).To(ContainSubstring("v1.14.5"))
 	g.Expect(string(out)).NotTo(ContainSubstring("v1.14.7"))
 	g.Expect(string(out)).To(ContainSubstring("wipe: null"))
+}
+
+// TestWithInstallerKeepsTheOtherInstallSettings checks that withInstaller swaps or removes only the
+// image of an install block that sets more than the image, so the DryRun still sees those settings.
+func TestWithInstallerKeepsTheOtherInstallSettings(t *testing.T) {
+	g := NewWithT(t)
+
+	config := []byte(`version: v1alpha1
+machine:
+  install:
+    image: factory.talos.dev/installer/aaaaaaaa:v1.14.5
+    disk: /dev/sda
+`)
+
+	swapped, err := withInstaller(config, "factory.talos.dev/installer/aaaaaaaa:v1.14.4")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(string(swapped)).To(ContainSubstring("image: factory.talos.dev/installer/aaaaaaaa:v1.14.4"))
+	g.Expect(string(swapped)).To(ContainSubstring("disk: /dev/sda"))
+
+	removed, err := withInstaller(config, "")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(string(removed)).NotTo(ContainSubstring("image:"))
+	g.Expect(string(removed)).To(ContainSubstring("disk: /dev/sda"))
 }

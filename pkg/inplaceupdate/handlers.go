@@ -50,10 +50,11 @@ const (
 	talosConfigSecretKey = "talosconfig"
 )
 
-// rebootRequiredConfigPaths are the machine configuration keys Talos can only change by booting
-// the node again; every other change is decided by the DryRun.
+// rebootRequiredConfigPaths are the machine configuration keys of the cluster identity, which a
+// node cannot change while it is a member; every other change is decided by the DryRun. The
+// machine install settings are not among them: Talos reads them only when it installs, and on
+// systemd-boot it ignores extraKernelArgs, which the Image Factory schematic of the installer sets.
 var rebootRequiredConfigPaths = []string{
-	"/machine/install",
 	"/cluster/id",
 	"/cluster/secret",
 	"/cluster/token",
@@ -849,37 +850,46 @@ func (h *Handler) planInPlaceUpdate(
 	}
 
 	if reason := rebootRequiredReason(ops); reason != "" {
-		if !installerOnly(ops) {
-			return inPlacePlan{reason: reason}, nil
-		}
+		return inPlacePlan{reason: reason}, nil
+	}
 
+	currentInstaller, err := installerImage(currentConfig)
+	if err != nil {
+		return inPlacePlan{}, err
+	}
+
+	desiredInstaller, err := installerImage(desiredConfig)
+	if err != nil {
+		return inPlacePlan{}, err
+	}
+
+	if currentInstaller != desiredInstaller {
 		decision, err := h.installerUpgrade(ctx, desiredConfig, desiredMachine)
 		if err != nil {
 			h.log.Info("the Talos image of the machine cannot be read, so its installer change is not decided", "machine", desiredMachine.Name, "error", err.Error())
 
-			return inPlacePlan{reason: reason}, nil
+			return inPlacePlan{reason: fmt.Sprintf("the Talos installer changes to %q and the machine does not report the image it runs", desiredInstaller)}, nil
 		}
 
-		if !decision.InPlace {
+		if decision.InPlace {
+			// The node installs the Talos image its machine configuration names and reboots into it,
+			// so the DryRun that decides the change is run without the installer: it answers for every
+			// other part of the configuration.
+			config, err := withInstaller(desiredConfig, currentInstaller)
+			if err != nil {
+				return inPlacePlan{}, err
+			}
+
+			h.log.Info("the machine installs the Talos installer of its machine configuration in place", "machine", desiredMachine.Name, "reason", decision.Reason)
+
+			return inPlacePlan{ops: ops, config: config, versionChange: currentVersion != desiredVersion}, nil
+		}
+
+		// A configuration that names the installer the node already runs installs nothing, so the
+		// DryRun decides it like any other change.
+		if !decision.Running {
 			return inPlacePlan{reason: decision.Reason}, nil
 		}
-
-		// The node installs the Talos image its machine configuration names and reboots into it, so
-		// the DryRun that decides the change is run without the installer: it answers for every other
-		// part of the configuration.
-		currentInstaller, err := installerImage(currentConfig)
-		if err != nil {
-			return inPlacePlan{}, err
-		}
-
-		config, err := withInstaller(desiredConfig, currentInstaller)
-		if err != nil {
-			return inPlacePlan{}, err
-		}
-
-		h.log.Info("the machine installs the Talos installer of its machine configuration in place", "machine", desiredMachine.Name, "reason", decision.Reason)
-
-		return inPlacePlan{ops: ops, config: config, versionChange: currentVersion != desiredVersion}, nil
 	}
 
 	if len(ops) == 0 && currentVersion == desiredVersion {
