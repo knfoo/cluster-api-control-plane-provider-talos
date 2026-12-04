@@ -219,4 +219,3 @@ provisioning:
 	g.Expect(string(removed)).To(ContainSubstring("kind: UnattendedInstallConfig"))
 	g.Expect(string(removed)).To(ContainSubstring("wipe: true"))
 }
-
