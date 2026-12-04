@@ -258,13 +258,16 @@ func talosImageOfInstaller(reference string) TalosImage {
 }
 
 // fakeDrainer stands in for the drainer of the workload cluster nodes: it records the drain and
-// uncordon calls the hooks made, and reports whether the node it was asked about is drained.
+// uncordon calls the hooks made, and reports whether the node it was asked about is drained and
+// back in service.
 type fakeDrainer struct {
 	drained      bool
 	drainError   error
 	uncordonErr  error
+	notReady     string
 	drainRuns    int
 	uncordonRuns int
+	readyChecks  []bool
 	kubeconfigs  [][]byte
 	addresses    []clusterv1.MachineAddress
 }
@@ -287,6 +290,14 @@ func (d *fakeDrainer) Uncordon(_ context.Context, kubeconfig []byte, addresses [
 	d.addresses = addresses
 
 	return d.uncordonErr
+}
+
+func (d *fakeDrainer) NotReady(_ context.Context, kubeconfig []byte, addresses []clusterv1.MachineAddress, controlPlane bool) (string, error) {
+	d.readyChecks = append(d.readyChecks, controlPlane)
+	d.kubeconfigs = append(d.kubeconfigs, kubeconfig)
+	d.addresses = addresses
+
+	return d.notReady, nil
 }
 
 // withKubeconfig adds the workload cluster kubeconfig the drainer reads to the fake cluster objects.
@@ -2548,4 +2559,98 @@ func TestUpdateMachineInstallsTheInstallerOfAnUnattendedInstallConfig(t *testing
 	finishInstalls(handler)
 
 	g.Expect(applier.upgrades).To(Equal([]string{"factory.talos.dev/installer/aaaaaaaa:v1.14.5"}))
+}
+
+// TestUpdateMachineWaitsForAControlPlaneNodeBackInService checks that a control-plane Machine whose
+// configuration is applied stays in progress until its etcd member is healthy and its node and
+// control-plane pods are Ready.
+func TestUpdateMachineWaitsForAControlPlaneNodeBackInService(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+	applier.etcdErrors = map[string]error{"10.0.0.1": errors.New(`the etcd member of Talos node "10.0.0.1" reports errors: not started`)}
+	drainer := &fakeDrainer{drained: true, notReady: `pod kube-system/kube-scheduler-cp-1 is not Ready`}
+
+	handler := fakeHandler(applier, &syncReader{
+		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.33.1")},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	})
+	handler.manifestSyncer = &recordingSyncer{proxyImage: "registry.k8s.io/kube-proxy:v1.33.1"}
+	handler.nodeDrainer = drainer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	applied := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, applied)
+	g.Expect(applied.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+
+	etcdDown := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, etcdDown)
+
+	g.Expect(etcdDown.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(etcdDown.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(etcdDown.Message).To(ContainSubstring("not started"))
+	g.Expect(drainer.readyChecks).To(BeEmpty(), "the node is read only after its etcd member is healthy")
+
+	applier.etcdErrors = nil
+
+	podDown := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, podDown)
+
+	g.Expect(podDown.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(podDown.Message).To(ContainSubstring("kube-scheduler-cp-1 is not Ready"))
+	g.Expect(drainer.readyChecks).To(Equal([]bool{true}), "a control-plane node is checked with its control-plane pods")
+
+	drainer.notReady = ""
+
+	done := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, done)
+
+	g.Expect(done.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(done.RetryAfterSeconds).To(BeZero())
+	g.Expect(applier.applyRuns).To(Equal(1))
+}
+
+// TestUpdateMachineWaitsForAWorkerNodeToBeReady checks that a worker Machine stays in progress until
+// its node is Ready, with no etcd member or control-plane pod to wait for.
+func TestUpdateMachineWaitsForAWorkerNodeToBeReady(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.etcdErrors = map[string]error{"10.0.0.2": errors.New("a worker runs no etcd member")}
+	drainer := &fakeDrainer{drained: true, notReady: `node "worker-1" is not Ready`}
+	handler := fakeHandler(applier, clusterMetadata())
+	handler.nodeDrainer = drainer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("worker-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	applied := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, applied)
+
+	waiting := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, waiting)
+
+	g.Expect(waiting.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(waiting.Message).To(ContainSubstring(`node "worker-1" is not Ready`))
+	g.Expect(drainer.readyChecks).To(Equal([]bool{false}))
+
+	drainer.notReady = ""
+
+	done := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, done)
+
+	g.Expect(done.RetryAfterSeconds).To(BeZero())
 }

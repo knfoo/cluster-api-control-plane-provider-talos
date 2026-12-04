@@ -8,6 +8,7 @@ package inplaceupdate
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	"github.com/go-logr/logr"
@@ -26,6 +27,10 @@ const (
 	daemonSetKind = "DaemonSet"
 )
 
+// controlPlaneStaticPods are the static pods of a control-plane node. Their mirror pods are named
+// <pod>-<node>.
+var controlPlaneStaticPods = []string{"kube-apiserver", "kube-controller-manager", "kube-scheduler"}
+
 // NodeDrainer cordons a node of the workload cluster, moves its workload off it and uncordons it
 // again when the node runs the Talos installer it installed.
 type NodeDrainer interface {
@@ -37,6 +42,11 @@ type NodeDrainer interface {
 
 	// Uncordon lets the node take workload again.
 	Uncordon(ctx context.Context, kubeconfig []byte, addresses []clusterv1.MachineAddress) error
+
+	// NotReady reports why the node is not back in service, or an empty string when it is: the node
+	// is Ready and, on a control-plane node, so are its kube-apiserver, kube-controller-manager and
+	// kube-scheduler pods. A workload cluster API that does not answer is a reason, not an error.
+	NotReady(ctx context.Context, kubeconfig []byte, addresses []clusterv1.MachineAddress, controlPlane bool) (string, error)
 }
 
 // NewKubeNodeDrainer builds the drainer that cordons and drains the nodes of the workload clusters
@@ -151,6 +161,98 @@ func (d *kubeNodeDrainer) Uncordon(ctx context.Context, kubeconfig []byte, addre
 	d.log.Info("the node is uncordoned", "node", node)
 
 	return nil
+}
+
+func (d *kubeNodeDrainer) NotReady(ctx context.Context, kubeconfig []byte, addresses []clusterv1.MachineAddress, controlPlane bool) (string, error) {
+	client, err := workloadClusterClient(kubeconfig)
+	if err != nil {
+		return "", err
+	}
+
+	defer client.Close()
+
+	name, err := nodeOfAddresses(ctx, client, addresses)
+	if err != nil {
+		return err.Error(), nil
+	}
+
+	if name == "" {
+		return "the machine has no node in the workload cluster", nil
+	}
+
+	node, err := client.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Sprintf("reading node %q of the workload cluster: %s", name, err), nil
+	}
+
+	var pods []corev1.Pod
+
+	if controlPlane {
+		list, err := client.CoreV1().Pods(metav1.NamespaceSystem).List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + name})
+		if err != nil {
+			return fmt.Sprintf("listing the pods of node %q: %s", name, err), nil
+		}
+
+		pods = list.Items
+	}
+
+	return nodeNotReady(*node, pods, controlPlane), nil
+}
+
+// nodeNotReady reports why a node is not back in service, or an empty string when it is.
+func nodeNotReady(node corev1.Node, pods []corev1.Pod, controlPlane bool) string {
+	if !nodeReady(node) {
+		return fmt.Sprintf("node %q is not Ready", node.Name)
+	}
+
+	if !controlPlane {
+		return ""
+	}
+
+	for _, static := range controlPlaneStaticPods {
+		name := static + "-" + node.Name
+
+		pod, ok := podNamed(pods, name)
+		if !ok {
+			return fmt.Sprintf("pod %s/%s does not exist", metav1.NamespaceSystem, name)
+		}
+
+		if !podReady(pod) {
+			return fmt.Sprintf("pod %s/%s is not Ready", metav1.NamespaceSystem, name)
+		}
+	}
+
+	return ""
+}
+
+func nodeReady(node corev1.Node) bool {
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+
+	return false
+}
+
+func podNamed(pods []corev1.Pod, name string) (corev1.Pod, bool) {
+	for _, pod := range pods {
+		if pod.Name == name {
+			return pod, true
+		}
+	}
+
+	return corev1.Pod{}, false
+}
+
+func podReady(pod corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+
+	return false
 }
 
 // workloadClusterClient builds the client of the workload cluster from the kubeconfig Cluster API

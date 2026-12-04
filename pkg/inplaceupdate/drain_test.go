@@ -108,3 +108,47 @@ func TestNodeMatchesMachineAddresses(t *testing.T) {
 	g.Expect(nodeMatches(node, []clusterv1.MachineAddress{{Type: clusterv1.MachineExternalIP, Address: "192.168.0.1"}})).To(BeFalse())
 	g.Expect(nodeMatches(corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}, []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.1"}})).To(BeFalse())
 }
+
+// TestNodeNotReady checks that a node is back in service only when it is Ready and, on a control
+// plane, its kube-apiserver, kube-controller-manager and kube-scheduler pods are Ready too.
+func TestNodeNotReady(t *testing.T) {
+	node := func(ready corev1.ConditionStatus) corev1.Node {
+		return corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "cp-1"},
+			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}},
+		}
+	}
+	pod := func(name string, ready corev1.ConditionStatus) corev1.Pod {
+		return corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: metav1.NamespaceSystem},
+			Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}}},
+		}
+	}
+	allReady := []corev1.Pod{
+		pod("kube-apiserver-cp-1", corev1.ConditionTrue),
+		pod("kube-controller-manager-cp-1", corev1.ConditionTrue),
+		pod("kube-scheduler-cp-1", corev1.ConditionTrue),
+	}
+
+	for _, tc := range []struct {
+		name         string
+		node         corev1.Node
+		pods         []corev1.Pod
+		controlPlane bool
+		want         string
+	}{
+		{"a NotReady worker", node(corev1.ConditionFalse), nil, false, `node "cp-1" is not Ready`},
+		{"a node with no Ready condition", corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cp-1"}}, nil, false, `node "cp-1" is not Ready`},
+		{"a Ready worker", node(corev1.ConditionTrue), nil, false, ""},
+		{"a NotReady control plane", node(corev1.ConditionFalse), allReady, true, `node "cp-1" is not Ready`},
+		{"a control plane without its scheduler pod", node(corev1.ConditionTrue), allReady[:2], true, "pod kube-system/kube-scheduler-cp-1 does not exist"},
+		{"a control plane whose controller-manager is not Ready", node(corev1.ConditionTrue), []corev1.Pod{
+			allReady[0], pod("kube-controller-manager-cp-1", corev1.ConditionFalse), allReady[2],
+		}, true, "pod kube-system/kube-controller-manager-cp-1 is not Ready"},
+		{"a control plane whose pods are all Ready", node(corev1.ConditionTrue), allReady, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			NewWithT(t).Expect(nodeNotReady(tc.node, tc.pods, tc.controlPlane)).To(Equal(tc.want))
+		})
+	}
+}

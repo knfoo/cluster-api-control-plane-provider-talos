@@ -396,6 +396,22 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 	}
 
 	if dryRun.NoChanges && (!staged || componentsAtTarget(status, target)) && !upgrading {
+		// Talos reports the configuration applied before the rebooted kubelet, etcd member and
+		// static pods are back; reporting the update done then lets the next control-plane
+		// Machine leave while this one still serves nothing.
+		reason, err := h.notInService(ctx, req.Desired.Machine, endpoint, applier, status.hasControlPlane())
+		if err != nil {
+			return err
+		}
+
+		if reason != "" {
+			h.log.Info("the machine is not back in service yet", "machine", machine, "endpoint", endpoint, "reason", reason, "retryAfterSeconds", DefaultRetryAfterSeconds)
+			resp.RetryAfterSeconds = DefaultRetryAfterSeconds
+			resp.Message = fmt.Sprintf("machine %q waits to be back in service: %s", machine, reason)
+
+			return nil
+		}
+
 		// The kube-proxy DaemonSet and the CoreDNS deployment live in the workload cluster, so a
 		// control-plane Machine is finished only after the bootstrap manifests of the new version
 		// are synced to it.
@@ -564,6 +580,24 @@ func (h *Handler) unhealthyEtcdPeer(ctx context.Context, machine clusterv1.Machi
 	}
 
 	return ""
+}
+
+// notInService reports why the node of a machine is not back in service, or an empty string when it
+// is: its node is Ready and, on a control-plane node, its etcd member is healthy and its
+// kube-apiserver, kube-controller-manager and kube-scheduler pods are Ready.
+func (h *Handler) notInService(ctx context.Context, machine clusterv1.Machine, endpoint string, applier Applier, controlPlane bool) (string, error) {
+	if controlPlane {
+		if err := applier.EtcdHealthy(ctx, endpoint); err != nil {
+			return err.Error(), nil
+		}
+	}
+
+	kubeconfig, addresses, err := h.nodeDrainerArgs(ctx, machine)
+	if err != nil {
+		return "", err
+	}
+
+	return h.nodeDrainer.NotReady(ctx, kubeconfig, addresses, controlPlane)
 }
 
 // workloadClusterKubeconfig returns the kubeconfig Cluster API keeps for the workload cluster the
