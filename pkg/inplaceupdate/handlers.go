@@ -23,7 +23,6 @@ import (
 	cabptv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/pkg/machineconfig"
 	talosconfig "github.com/siderolabs/talos/pkg/machinery/client/config"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
@@ -79,11 +78,6 @@ type Handler struct {
 	// cannot be one. The manager that serves the hooks sets it.
 	talosEndpoint func(address string) (string, bool)
 
-	// manifestsSynced marks the clusters and Kubernetes versions whose bootstrap manifests were
-	// synced, so an idempotent sync is not repeated.
-	manifestsSynced   map[string]bool
-	manifestsSyncedMu sync.Mutex
-
 	// installs are the running installs of a Talos installer, by installKey.
 	installs   map[string]*installJob
 	installsMu sync.Mutex
@@ -109,15 +103,14 @@ func newHandler(metadata MetadataReader, log logr.Logger, timeout time.Duration,
 	}
 
 	return &Handler{
-		log:             log,
-		timeout:         timeout,
-		metadata:        metadata,
-		manifestSyncer:  NewKubeManifestSyncer(log),
-		nodeDrainer:     NewKubeNodeDrainer(log),
-		newApplier:      applierFor,
-		talosEndpoint:   talosEndpoint,
-		manifestsSynced: map[string]bool{},
-		installs:        map[string]*installJob{},
+		log:            log,
+		timeout:        timeout,
+		metadata:       metadata,
+		manifestSyncer: NewKubeManifestSyncer(log),
+		nodeDrainer:    NewKubeNodeDrainer(log),
+		newApplier:     applierFor,
+		talosEndpoint:  talosEndpoint,
+		installs:       map[string]*installJob{},
 	}
 }
 
@@ -664,25 +657,27 @@ func (h *Handler) nodeDrainerArgs(ctx context.Context, machine clusterv1.Machine
 // workload cluster, once per cluster and version. It returns the retry delay and whether the Machine's
 // update is complete.
 //
-// The decision is read from the control plane and the kube-proxy DaemonSet, not from a previous hook call,
-// so neither a provider restart nor a failed call skips the sync. The sync runs on the control-plane Machine
-// whose peers are already at the target: the trigger updates one Machine at a time, so holding the first open
-// until its peers catch up would stall the rollout. A peer that cannot be read keeps the update in progress.
+// The decision is read from the control plane and the version recorded on it after the last sync, not
+// from a previous hook call, so neither a provider restart nor a failed call skips the sync. The sync runs
+// on the control-plane Machine whose peers are already at the target: the trigger updates one Machine at a
+// time, so holding the first open until its peers catch up would stall the rollout. A peer that cannot be
+// read keeps the update in progress.
 func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, talosVersion, endpoint, target string, applier Applier) (int32, bool, error) {
 	if h.manifestSyncer == nil {
 		return 0, true, nil
 	}
 
-	// The sync of one Kubernetes version of one cluster happens exactly once.
-	key := machine.Namespace + "/" + machine.Spec.ClusterName + "/" + target
+	recorder, recorded := h.metadata.(ManifestSyncRecorder)
 
-	// The mutex guards the map only: a slow node must not block the hook of another machine.
-	h.manifestsSyncedMu.Lock()
-	alreadySynced := h.manifestsSynced[key]
-	h.manifestsSyncedMu.Unlock()
+	if recorded {
+		synced, err := recorder.SyncedManifestsVersion(ctx, machine.Namespace, machine.Spec.ClusterName)
+		if err != nil {
+			return 0, false, err
+		}
 
-	if alreadySynced {
-		return 0, true, nil
+		if synced == target {
+			return 0, true, nil
+		}
 	}
 
 	if reader, ok := h.metadata.(ControlPlaneMachineReader); ok {
@@ -728,34 +723,9 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 		return 0, false, err
 	}
 
-	// Only a Kubernetes version upgrade syncs the bootstrap manifests. The decision comes from the
-	// workload cluster, whose kube-proxy DaemonSet carries the version the manifests last synced:
-	// Cluster API replaces the Updating condition message of the Machine when a hook call fails.
-	proxyImage, err := h.manifestSyncer.KubernetesVersion(ctx, kubeconfig)
-	if err != nil {
-		return 0, false, errors.Wrapf(err, "reading the Kubernetes version of the workload cluster of cluster %q", machine.Spec.ClusterName)
-	}
-
-	if componentAtTarget(proxyImage, target) {
-		h.log.Info("the update of the machine does not change its Kubernetes version, so the bootstrap manifests of the workload cluster are left alone", "machine", machine.Name, "version", target, "kube-proxy", proxyImage)
-
-		return 0, true, nil
-	}
-
 	objects, err := applier.BootstrapManifests(ctx, endpoint)
 	if err != nil {
 		return 0, false, errors.Wrapf(err, "reading the bootstrap manifests of machine %q", machine.Name)
-	}
-
-	// kube-proxy is applied last: its image is the marker the next hook call reads, so a sync that
-	// stopped on an earlier manifest is still visible as unfinished.
-	objects = kubeProxyLast(objects)
-
-	h.manifestsSyncedMu.Lock()
-	defer h.manifestsSyncedMu.Unlock()
-
-	if h.manifestsSynced[key] {
-		return 0, true, nil
 	}
 
 	if err := h.manifestSyncer.SyncManifests(ctx, kubeconfig, objects, talosVersion); err != nil {
@@ -768,22 +738,15 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 		return 0, false, err
 	}
 
-	h.manifestsSynced[key] = true
-	h.log.Info("the bootstrap manifests were synced to the workload cluster", "cluster", machine.Spec.ClusterName, "version", target, "manifests", len(objects))
-
-	return 0, true, nil
-}
-
-// kubeProxyLast moves the kube-proxy DaemonSet to the end of the manifest list, leaving the
-// order of the other manifests as the node rendered them.
-func kubeProxyLast(objects []*unstructured.Unstructured) []*unstructured.Unstructured {
-	for index, object := range objects {
-		if object.GetKind() == "DaemonSet" && object.GetName() == kubeProxyDaemonSetName {
-			return append(append(objects[:index], objects[index+1:]...), object)
+	if recorded {
+		if err := recorder.RecordSyncedManifests(ctx, machine.Namespace, machine.Spec.ClusterName, target); err != nil {
+			return 0, false, err
 		}
 	}
 
-	return objects
+	h.log.Info("the bootstrap manifests were synced to the workload cluster", "cluster", machine.Spec.ClusterName, "version", target, "manifests", len(objects))
+
+	return 0, true, nil
 }
 
 // rebootRequiredReason returns the first machine configuration path in the diff that Talos can only

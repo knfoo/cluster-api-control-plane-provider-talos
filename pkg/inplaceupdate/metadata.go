@@ -20,6 +20,7 @@ import (
 	"github.com/pkg/errors"
 	cabptv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/pkg/machineconfig"
+	controlplanev1beta1 "github.com/siderolabs/cluster-api-control-plane-provider-talos/api/v1beta1"
 	"github.com/siderolabs/talos/pkg/machinery/config/generate/secrets"
 	talosmachine "github.com/siderolabs/talos/pkg/machinery/config/machine"
 	"gopkg.in/yaml.v3"
@@ -68,6 +69,21 @@ type MachineSetMachineReader interface {
 	// machine set has no Machines yet.
 	MachineSetMachines(ctx context.Context, namespace, machineSetName string) ([]clusterv1.Machine, error)
 }
+
+// ManifestSyncRecorder keeps the Kubernetes version whose bootstrap manifests were last synced to a
+// cluster. It is an optional capability of a MetadataReader: the record outlives a restart of the
+// provider, so a Machine update that keeps the Kubernetes version does not sync again.
+type ManifestSyncRecorder interface {
+	// SyncedManifestsVersion returns the recorded version, or "" when none is recorded.
+	SyncedManifestsVersion(ctx context.Context, namespace, clusterName string) (string, error)
+
+	// RecordSyncedManifests records version as synced.
+	RecordSyncedManifests(ctx context.Context, namespace, clusterName, version string) error
+}
+
+// syncedManifestsAnnotation on a TalosControlPlane holds the Kubernetes version whose bootstrap
+// manifests the in-place update hooks last synced to the workload cluster.
+const syncedManifestsAnnotation = "controlplane.cluster.x-k8s.io/synced-bootstrap-manifests"
 
 // NewKubeMetadataReader builds a reader that reads from the management cluster with the given client.
 func NewKubeMetadataReader(c client.Client) MetadataReader {
@@ -143,6 +159,57 @@ func (r *kubeMetadataReader) listMachines(ctx context.Context, namespace string,
 	}
 
 	return list.Items, nil
+}
+
+func (r *kubeMetadataReader) SyncedManifestsVersion(ctx context.Context, namespace, clusterName string) (string, error) {
+	controlPlane, err := r.controlPlane(ctx, namespace, clusterName)
+	if err != nil {
+		return "", err
+	}
+
+	return controlPlane.Annotations[syncedManifestsAnnotation], nil
+}
+
+func (r *kubeMetadataReader) RecordSyncedManifests(ctx context.Context, namespace, clusterName, version string) error {
+	controlPlane, err := r.controlPlane(ctx, namespace, clusterName)
+	if err != nil {
+		return err
+	}
+
+	patch := client.MergeFrom(controlPlane.DeepCopy())
+
+	if controlPlane.Annotations == nil {
+		controlPlane.Annotations = map[string]string{}
+	}
+
+	controlPlane.Annotations[syncedManifestsAnnotation] = version
+
+	if err := r.client.Patch(ctx, controlPlane, patch); err != nil {
+		return errors.Wrapf(err, "recording the synced bootstrap manifests on TalosControlPlane %q", controlPlane.Name)
+	}
+
+	return nil
+}
+
+// controlPlane reads the TalosControlPlane the Cluster of clusterName names as its control plane.
+func (r *kubeMetadataReader) controlPlane(ctx context.Context, namespace, clusterName string) (*controlplanev1beta1.TalosControlPlane, error) {
+	cluster, err := r.Cluster(ctx, namespace, clusterName)
+	if err != nil {
+		return nil, err
+	}
+
+	ref := cluster.Spec.ControlPlaneRef
+	if ref.Kind != "TalosControlPlane" || ref.APIGroup != controlplanev1beta1.GroupVersion.Group {
+		return nil, errors.Errorf("the control plane of cluster %q is %s %q, not a TalosControlPlane", clusterName, ref.Kind, ref.Name)
+	}
+
+	controlPlane := &controlplanev1beta1.TalosControlPlane{}
+
+	if err := r.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, controlPlane); err != nil {
+		return nil, errors.Wrapf(err, "reading the TalosControlPlane %q of namespace %q", ref.Name, namespace)
+	}
+
+	return controlPlane, nil
 }
 
 func (r *kubeMetadataReader) Secret(ctx context.Context, namespace, name string) (map[string][]byte, error) {

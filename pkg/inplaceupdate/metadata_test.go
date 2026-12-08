@@ -14,6 +14,7 @@ import (
 	. "github.com/onsi/gomega"
 	cabptv1beta1 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1beta1"
 	"github.com/siderolabs/cluster-api-bootstrap-provider-talos/pkg/machineconfig"
+	controlplanev1beta1 "github.com/siderolabs/cluster-api-control-plane-provider-talos/api/v1beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -28,6 +29,7 @@ func metadataClient(objects ...client.Object) client.Client {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = clusterv1.AddToScheme(scheme)
+	_ = controlplanev1beta1.AddToScheme(scheme)
 
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 }
@@ -276,4 +278,43 @@ func TestMachineSetMachinesReadsOnlyTheMachinesOfItsNamespace(t *testing.T) {
 	machines, err = reader.(MachineSetMachineReader).MachineSetMachines(context.Background(), "namespace-without-machines", "workers-abc123")
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(machines).To(BeEmpty())
+}
+
+// The synced version lives on the TalosControlPlane the Cluster names, so a restarted provider reads
+// it back.
+func TestManifestSyncRecorderKeepsTheVersionOnTheTalosControlPlane(t *testing.T) {
+	g := NewWithT(t)
+
+	cluster := &clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-cluster"},
+		Spec: clusterv1.ClusterSpec{
+			ControlPlaneRef: clusterv1.ContractVersionedObjectReference{
+				APIGroup: controlplanev1beta1.GroupVersion.Group,
+				Kind:     "TalosControlPlane",
+				Name:     "test-cluster-cp",
+			},
+		},
+	}
+	controlPlane := &controlplanev1beta1.TalosControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-cluster-cp"},
+	}
+
+	metadataClient := metadataClient(cluster, controlPlane)
+	recorder, ok := NewKubeMetadataReader(metadataClient).(ManifestSyncRecorder)
+	g.Expect(ok).To(BeTrue())
+
+	version, err := recorder.SyncedManifestsVersion(context.Background(), "default", "test-cluster")
+	g.Expect(err).To(Succeed())
+	g.Expect(version).To(BeEmpty())
+
+	g.Expect(recorder.RecordSyncedManifests(context.Background(), "default", "test-cluster", "v1.36.7")).To(Succeed())
+
+	restarted := NewKubeMetadataReader(metadataClient).(ManifestSyncRecorder)
+	version, err = restarted.SyncedManifestsVersion(context.Background(), "default", "test-cluster")
+	g.Expect(err).To(Succeed())
+	g.Expect(version).To(Equal("v1.36.7"))
+
+	stored := &controlplanev1beta1.TalosControlPlane{}
+	g.Expect(metadataClient.Get(context.Background(), client.ObjectKeyFromObject(controlPlane), stored)).To(Succeed())
+	g.Expect(stored.Annotations).To(HaveKeyWithValue(syncedManifestsAnnotation, "v1.36.7"))
 }

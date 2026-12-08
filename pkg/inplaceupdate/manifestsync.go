@@ -17,15 +17,12 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
-	"github.com/siderolabs/go-kubernetes/kubernetes"
 	"github.com/siderolabs/go-kubernetes/kubernetes/manifests"
 	"github.com/siderolabs/go-kubernetes/kubernetes/ssa"
 	"github.com/siderolabs/go-kubernetes/kubernetes/ssa/cli"
 	apimachine "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	"github.com/siderolabs/talos/pkg/machinery/compatibility"
 	"github.com/siderolabs/talos/pkg/machinery/constants"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
@@ -37,11 +34,6 @@ const (
 	// the applied bootstrap manifests to reconcile in the workload cluster.
 	manifestSyncWaitInterval = 2 * time.Second
 	manifestSyncWaitTimeout  = 5 * time.Second
-
-	// kubeProxyNamespace and kubeProxyDaemonSetName name the DaemonSet the bootstrap manifests
-	// manage in every Talos bootstrapped cluster.
-	kubeProxyNamespace     = "kube-system"
-	kubeProxyDaemonSetName = "kube-proxy"
 
 	// workloadClientQPS and workloadClientBurst replace client-go's 5/10 limit. The manifest sync
 	// dry-runs every bootstrap object inside the 10s UpdateMachine hook deadline, and a CNI from
@@ -57,11 +49,6 @@ var errManifestsNotReconciled = errors.New("the synced bootstrap manifests are n
 
 // ManifestSyncer applies the bootstrap manifests read from a Talos node to the workload cluster.
 type ManifestSyncer interface {
-	// KubernetesVersion reports the Kubernetes version the kube-proxy DaemonSet of the workload
-	// cluster runs, as an image reference. A cluster without a kube-proxy is reported as an empty
-	// image.
-	KubernetesVersion(ctx context.Context, kubeconfig []byte) (string, error)
-
 	// SyncManifests applies objects read from the COSI state of a control-plane node to the cluster
 	// described by kubeconfig. talosVersion decides whether the server-side-apply sync is available.
 	// An error wrapping errManifestsNotReconciled means the objects were applied and are still
@@ -95,37 +82,6 @@ func workloadClusterConfig(kubeconfig []byte) (*rest.Config, error) {
 	config.Burst = workloadClientBurst
 
 	return config, nil
-}
-
-// KubernetesVersion reads the image of the kube-proxy DaemonSet from the workload cluster.
-func (s *kubeManifestSyncer) KubernetesVersion(ctx context.Context, kubeconfig []byte) (string, error) {
-	restConfig, err := workloadClusterConfig(kubeconfig)
-	if err != nil {
-		return "", err
-	}
-
-	client, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		return "", errors.Wrap(err, "creating the client for the workload cluster")
-	}
-
-	defer client.Close()
-
-	daemonSet, err := client.AppsV1().DaemonSets(kubeProxyNamespace).Get(ctx, kubeProxyDaemonSetName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-
-		return "", errors.Wrapf(err, "reading the %s DaemonSet of the workload cluster", kubeProxyDaemonSetName)
-	}
-
-	containers := daemonSet.Spec.Template.Spec.Containers
-	if len(containers) == 0 {
-		return "", errors.Errorf("the %s DaemonSet of the workload cluster has no container", kubeProxyDaemonSetName)
-	}
-
-	return containers[0].Image, nil
 }
 
 // SyncManifests applies the bootstrap manifests, choosing the server-side-apply or the legacy sync

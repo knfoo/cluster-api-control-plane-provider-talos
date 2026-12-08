@@ -1075,12 +1075,13 @@ func TestUpdateMachineConfigOnlyDoesNotSyncBootstrapManifests(t *testing.T) {
 	applier := newFakeApplier()
 	applier.node = controlPlaneNode()
 
-	// The workload cluster runs the Kubernetes version of the Machine, so no manifest of a new
-	// version has to be synced to it.
-	syncer := &recordingSyncer{proxyImage: "registry.k8s.io/kube-proxy:v1.33.1"}
+	// The manifests of the Machine's Kubernetes version were synced already, so none has to be
+	// synced again.
+	syncer := &recordingSyncer{}
 	reader := &syncReader{
 		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.33.1")},
 		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+		synced:     "v1.33.1",
 	}
 
 	handler := fakeHandler(applier, reader)
@@ -1176,9 +1177,8 @@ func TestUpdateMachineSyncsBootstrapManifestsForAKubernetesVersionChange(t *test
 // staged its last Kubernetes component but before the bootstrap manifests were synced - the
 // workload cluster was not reachable yet, for example. Cluster API reports the failure in the
 // Machine's Updating condition, replacing the progress message of the hook, so the next call finds
-// no trace of the upgrade in the Machine. The kube-proxy DaemonSet of the workload cluster still
-// runs the old version, which is the state a failed call cannot overwrite, so the retry syncs the
-// manifests and completes the update.
+// no trace of the upgrade in the Machine. The failed call recorded no synced version, so the retry
+// syncs the manifests and completes the update.
 func TestUpdateMachineSyncsAgainAfterAFailedHookCall(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1230,19 +1230,19 @@ func TestUpdateMachineSyncsAgainAfterAFailedHookCall(t *testing.T) {
 	g.Expect(retried.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(retried.RetryAfterSeconds).To(BeZero())
 	g.Expect(syncer.calls).To(Equal(2), "the failed hook call did not make the retry skip the sync")
-	g.Expect(syncer.proxyImage).To(Equal("registry.k8s.io/kube-proxy:v1.34.0"))
+	g.Expect(reader.synced).To(Equal("v1.34.0"))
 }
 
 // TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy covers a workload cluster that runs
-// no kube-proxy DaemonSet, because its CNI replaces the proxy. Reading the DaemonSet is not an error there:
-// the manifests give no Kubernetes version to compare against, so the hook syncs them.
+// no kube-proxy DaemonSet, because its CNI replaces the proxy, so nothing in the workload cluster says
+// which version was synced: the hook syncs once and the version
+// recorded on the control plane keeps a restarted provider from syncing again on a later update.
 func TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy(t *testing.T) {
 	g := NewWithT(t)
 
 	applier := newFakeApplier()
 	applier.node = controlPlaneNode()
 
-	// An empty proxyImage stands for a cluster whose kube-proxy DaemonSet does not exist.
 	syncer := &recordingSyncer{}
 	reader := &syncReader{
 		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.33.1")},
@@ -1270,31 +1270,28 @@ func TestUpdateMachineSyncsBootstrapManifestsOfAClusterWithoutKubeProxy(t *testi
 	g.Expect(first.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), "a cluster without kube-proxy does not fail the hook")
 	g.Expect(first.RetryAfterSeconds).To(BeZero())
 	g.Expect(syncer.calls).To(Equal(1), "the hook syncs the manifests as the seed did")
+	g.Expect(reader.synced).To(Equal("v1.33.1"))
 
-	// The sync put the kube-proxy DaemonSet in the cluster, so the next call finds the marker at
-	// the target version and leaves the manifests alone.
+	// The provider restarts and the Machine is updated again at the same Kubernetes version.
+	restarted := fakeHandler(applier, reader)
+	restarted.manifestSyncer = syncer
+
 	again := &runtimehooksv1.UpdateMachineResponse{}
-	handler.UpdateMachine(context.Background(), request, again)
+	restarted.UpdateMachine(context.Background(), request, again)
 
 	g.Expect(again.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(again.RetryAfterSeconds).To(BeZero())
-	g.Expect(syncer.calls).To(Equal(1))
+	g.Expect(syncer.calls).To(Equal(1), "the recorded version keeps the restarted provider from syncing again")
 }
 
 // partialSyncer stands in for a sync that reaches the workload cluster but stops on one of the
-// manifests. It records every manifest it managed to apply and reports the kube-proxy image of
-// the cluster afterwards, which is the version the next hook call reads.
+// manifests. It records every manifest it managed to apply.
 type partialSyncer struct {
-	calls      int
-	manifests  []*unstructured.Unstructured
-	applied    []string
-	proxyImage string
-	failOn     string
-	err        error
-}
-
-func (s *partialSyncer) KubernetesVersion(_ context.Context, _ []byte) (string, error) {
-	return s.proxyImage, nil
+	calls     int
+	manifests []*unstructured.Unstructured
+	applied   []string
+	failOn    string
+	err       error
 }
 
 func (s *partialSyncer) SyncManifests(_ context.Context, _ []byte, objects []*unstructured.Unstructured, _ string) error {
@@ -1307,19 +1304,14 @@ func (s *partialSyncer) SyncManifests(_ context.Context, _ []byte, objects []*un
 		}
 
 		s.applied = append(s.applied, object.GetName())
-
-		if image := kubeProxyImage([]*unstructured.Unstructured{object}); image != "" {
-			s.proxyImage = image
-		}
 	}
 
 	return nil
 }
 
 // TestUpdateMachineSyncsAgainAfterAPartiallyAppliedSync covers the sync that applied some of the
-// bootstrap manifests and then failed on another one. The kube-proxy DaemonSet is the last
-// manifest the hook applies, so a sync that stops earlier leaves its image at the old version
-// and the retry syncs again rather than finishing the update with half of the manifests applied.
+// bootstrap manifests and then failed on another one. The failed sync records no synced version, so
+// the retry syncs again rather than finishing the update with half of the manifests applied.
 func TestUpdateMachineSyncsAgainAfterAPartiallyAppliedSync(t *testing.T) {
 	g := NewWithT(t)
 
@@ -1356,8 +1348,7 @@ func TestUpdateMachineSyncsAgainAfterAPartiallyAppliedSync(t *testing.T) {
 
 	g.Expect(failed.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
 	g.Expect(failed.Message).To(ContainSubstring("the coredns Deployment of the workload cluster is not reachable"))
-	g.Expect(syncer.manifests[len(syncer.manifests)-1].GetName()).To(Equal("kube-proxy"), "the hook applies kube-proxy last, so a failed sync cannot leave its image at the target version")
-	g.Expect(syncer.proxyImage).To(BeEmpty(), "the failed sync did not reach kube-proxy")
+	g.Expect(reader.synced).To(BeEmpty(), "the failed sync records no version")
 
 	syncer.failOn = ""
 	syncer.err = nil
@@ -1368,7 +1359,7 @@ func TestUpdateMachineSyncsAgainAfterAPartiallyAppliedSync(t *testing.T) {
 	g.Expect(retried.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(retried.RetryAfterSeconds).To(BeZero())
 	g.Expect(syncer.calls).To(Equal(2), "the partially applied sync did not make the retry skip the sync")
-	g.Expect(syncer.proxyImage).To(Equal("registry.k8s.io/kube-proxy:v1.34.0"))
+	g.Expect(reader.synced).To(Equal("v1.34.0"))
 }
 
 // e2e case: the current Machine carries spec.bootstrap.dataSecretName written by the
@@ -2575,8 +2566,9 @@ func TestUpdateMachineWaitsForAControlPlaneNodeBackInService(t *testing.T) {
 	handler := fakeHandler(applier, &syncReader{
 		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.33.1")},
 		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+		synced:     "v1.33.1",
 	})
-	handler.manifestSyncer = &recordingSyncer{proxyImage: "registry.k8s.io/kube-proxy:v1.33.1"}
+	handler.manifestSyncer = &recordingSyncer{}
 	handler.nodeDrainer = drainer
 
 	request := &runtimehooksv1.UpdateMachineRequest{
