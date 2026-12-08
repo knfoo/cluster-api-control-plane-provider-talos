@@ -161,11 +161,18 @@ func (s *kubeManifestSyncer) SyncManifests(ctx context.Context, kubeconfig []byt
 
 		// ConfigMaps and Secrets are applied in their own stage, before the DaemonSet, so the
 		// checksum-linked manifests reconcile after their inputs.
+		//
+		// The inventory is the one Talos keeps for every manifest it applied, extra and inline
+		// manifests included. A prune deletes each listed object missing from objects, and Talos
+		// never re-creates an object it has already listed, so a node that reads back fewer
+		// manifests than it applied would take a CNI or kube-vip out of the cluster. Removing an
+		// object stays with talosctl upgrade-k8s.
 		changes, err := manager.Apply(ctx, objects, ssa.ApplyOptions{
 			CustomStageKinds: map[schema.GroupKind]struct{}{
 				schema.ParseGroupKind("ConfigMap"): {},
 				schema.ParseGroupKind("Secret"):    {},
 			},
+			NoPrune: true,
 		})
 		if err != nil {
 			return errors.Wrap(err, "syncing the bootstrap manifests with server-side apply")
