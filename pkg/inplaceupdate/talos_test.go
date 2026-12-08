@@ -75,7 +75,15 @@ func (s *nodeState) Get(ctx context.Context, pointer resource.Pointer, options .
 }
 
 func (s *nodeState) List(ctx context.Context, kind resource.Kind, options ...state.ListOption) (resource.List, error) {
-	return resource.List{}, nil
+	list := resource.List{}
+
+	for _, res := range s.resources {
+		if res.Metadata().Namespace() == kind.Namespace() && res.Metadata().Type() == kind.Type() {
+			list.Items = append(list.Items, res)
+		}
+	}
+
+	return list, nil
 }
 
 // notFoundError implements state.ErrNotFound, the way the COSI runtime reports a resource
@@ -194,6 +202,68 @@ func TestNodeStatusDoesNotSwallowReadErrors(t *testing.T) {
 	g.Expect(err).NotTo(BeNil())
 	g.Expect(err.Error()).To(ContainSubstring("10.67.244.22"))
 	g.Expect(status).To(Equal(NodeStatus{}))
+}
+
+// bootstrapManifestResources are the resources of a control-plane node that applies the built-in
+// CoreDNS manifest, one URL extra manifest and one inline manifest.
+func bootstrapManifestResources() []resource.Resource {
+	config := k8s.NewExtraManifestsConfig()
+	config.TypedSpec().ExtraManifests = []k8s.ExtraManifest{
+		{Name: "extra-0-cilium.yaml", URL: "https://example.com/cilium.yaml", Priority: "99"},
+		{Name: "kube-vip", Priority: "99", InlineManifest: "kind: DaemonSet"},
+	}
+
+	manifest := func(id, kind, name string) *k8s.Manifest {
+		res := k8s.NewManifest(k8s.ControlPlaneNamespaceName, id)
+		res.TypedSpec().Items = []k8s.SingleManifest{{Object: map[string]any{
+			"kind":     kind,
+			"metadata": map[string]any{"name": name},
+		}}}
+
+		return res
+	}
+
+	return []resource.Resource{
+		config,
+		manifest("11-core-dns", "Deployment", "coredns"),
+		manifest("99-extra-0-cilium.yaml", "DaemonSet", "cilium"),
+		manifest("99-kube-vip", "DaemonSet", "kube-vip-ds"),
+	}
+}
+
+func TestBootstrapManifestsOfReadsEveryManifestOfTheNode(t *testing.T) {
+	g := NewWithT(t)
+
+	objects, err := bootstrapManifestsOf(context.Background(), newNodeState(bootstrapManifestResources()...))
+	g.Expect(err).To(Succeed())
+
+	names := []string{}
+	for _, object := range objects {
+		names = append(names, object.GetName())
+	}
+
+	g.Expect(names).To(ConsistOf("coredns", "cilium", "kube-vip-ds"))
+}
+
+// Talos removes every extra and inline Manifest while the node has no ExtraManifestsConfig, so a
+// list read then holds only the built-ins.
+func TestBootstrapManifestsOfRefusesANodeWithoutItsExtraManifestsConfig(t *testing.T) {
+	g := NewWithT(t)
+
+	resources := bootstrapManifestResources()[1:2]
+
+	_, err := bootstrapManifestsOf(context.Background(), newNodeState(resources...))
+	g.Expect(errors.Is(err, errBootstrapManifestsIncomplete)).To(BeTrue(), "error: %v", err)
+}
+
+func TestBootstrapManifestsOfRefusesANodeMissingAManifestOfItsConfiguration(t *testing.T) {
+	g := NewWithT(t)
+
+	resources := bootstrapManifestResources()
+
+	_, err := bootstrapManifestsOf(context.Background(), newNodeState(resources[0], resources[1], resources[3]))
+	g.Expect(errors.Is(err, errBootstrapManifestsIncomplete)).To(BeTrue(), "error: %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("99-extra-0-cilium.yaml"))
 }
 
 func TestNodeStatusRequiresAnEndpoint(t *testing.T) {

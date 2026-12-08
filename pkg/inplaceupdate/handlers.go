@@ -725,6 +725,12 @@ func (h *Handler) syncManifests(ctx context.Context, machine clusterv1.Machine, 
 
 	objects, err := applier.BootstrapManifests(ctx, endpoint)
 	if err != nil {
+		if errors.Is(err, errBootstrapManifestsIncomplete) {
+			h.log.Info("the node does not hold all of its bootstrap manifests yet, so they are not synced", "machine", machine.Name, "version", target, "reason", err.Error(), "retryAfterSeconds", DefaultRetryAfterSeconds)
+
+			return DefaultRetryAfterSeconds, false, nil
+		}
+
 		return 0, false, errors.Wrapf(err, "reading the bootstrap manifests of machine %q", machine.Name)
 	}
 

@@ -122,6 +122,8 @@ type fakeApplier struct {
 	// upgradeGate, when set, holds every Upgrade until the test closes it, the way a node pulling a
 	// large installer does for longer than one hook request.
 	upgradeGate chan struct{}
+	// manifestsError makes the fake node fail to report its bootstrap manifests.
+	manifestsError error
 }
 
 func newFakeApplier() *fakeApplier {
@@ -311,6 +313,10 @@ func (f *fakeMetadata) withKubeconfig() *fakeMetadata {
 // DaemonSet Talos renders from the node's BootstrapManifestsConfig, carrying the image the
 // node reports.
 func (f *fakeApplier) BootstrapManifests(_ context.Context, endpoint string) ([]*unstructured.Unstructured, error) {
+	if f.manifestsError != nil {
+		return nil, f.manifestsError
+	}
+
 	node := f.node
 
 	if status, ok := f.nodes[endpoint]; ok {

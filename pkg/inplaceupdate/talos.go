@@ -16,7 +16,6 @@ import (
 	"github.com/cosi-project/runtime/pkg/safe"
 	"github.com/cosi-project/runtime/pkg/state"
 	"github.com/pkg/errors"
-	"github.com/siderolabs/go-kubernetes/kubernetes/manifests"
 	"github.com/siderolabs/talos/pkg/machinery/api/common"
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
 	talosclient "github.com/siderolabs/talos/pkg/machinery/client"
@@ -322,8 +321,9 @@ type Applier interface {
 	// EtcdHealthy returns an error when the etcd member of the node does not answer or reports
 	// errors.
 	EtcdHealthy(ctx context.Context, endpoint string) error
-	// BootstrapManifests returns the bootstrap manifests (kube-proxy, CoreDNS) the node has for
-	// its Kubernetes cluster, as Talos stores them in its COSI state.
+	// BootstrapManifests returns every manifest object Talos applies to the node's Kubernetes
+	// cluster, extra and inline manifests included, as Talos stores them in its COSI state. An error
+	// wrapping errBootstrapManifestsIncomplete means the node does not hold all of them yet.
 	BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error)
 }
 
@@ -418,8 +418,11 @@ func talosImageOf(ctx context.Context, client *talosclient.Client, endpoint stri
 	return image, nil
 }
 
-// BootstrapManifests reads the bootstrap manifests Talos keeps for the Kubernetes cluster: the
-// kube-proxy DaemonSet and the CoreDNS deployment.
+// errBootstrapManifestsIncomplete reports a node whose COSI state lacks a manifest of its machine
+// configuration.
+var errBootstrapManifestsIncomplete = errors.New("the node does not hold every manifest of its machine configuration")
+
+// BootstrapManifests reads the manifests Talos keeps for the Kubernetes cluster.
 func (a *TalosApplier) BootstrapManifests(ctx context.Context, endpoint string) ([]*unstructured.Unstructured, error) {
 	if endpoint == "" {
 		return nil, errors.New("no Talos endpoint for the machine")
@@ -436,8 +439,49 @@ func (a *TalosApplier) BootstrapManifests(ctx context.Context, endpoint string) 
 
 	defer client.Close()
 
-	// GetBootstrapManifests returns unstructured objects, the type the ManifestSyncer takes.
-	return manifests.GetBootstrapManifests(talosclient.WithNode(ctx, endpoint), client.COSI, nil)
+	return bootstrapManifestsOf(talosclient.WithNode(ctx, endpoint), client.COSI)
+}
+
+// bootstrapManifestsOf reads the objects of every Manifest resource of a node, and fails unless
+// there is one for each extra and inline manifest of its ExtraManifestsConfig. Talos removes all of
+// those Manifests while ExtraManifestsConfig is missing, for a moment after a configuration change,
+// and writes a URL manifest only once its download succeeds.
+func bootstrapManifestsOf(ctx context.Context, reader state.CoreStateReader) ([]*unstructured.Unstructured, error) {
+	config, err := safe.StateGet[*k8s.ExtraManifestsConfig](ctx, reader, k8s.NewExtraManifestsConfig().Metadata())
+	if err != nil {
+		if state.IsNotFoundError(err) {
+			return nil, errors.Wrap(errBootstrapManifestsIncomplete, "the node has no extra manifests configuration")
+		}
+
+		return nil, errors.Wrap(err, "reading the extra manifests configuration")
+	}
+
+	list, err := safe.StateList[*k8s.Manifest](ctx, reader, resource.NewMetadata(k8s.ControlPlaneNamespaceName, k8s.ManifestType, "", resource.VersionUndefined))
+	if err != nil {
+		return nil, errors.Wrap(err, "listing the bootstrap manifests")
+	}
+
+	present := map[resource.ID]struct{}{}
+	objects := []*unstructured.Unstructured{}
+
+	for manifest := range list.All() {
+		present[manifest.Metadata().ID()] = struct{}{}
+
+		for _, item := range manifest.TypedSpec().Items {
+			objects = append(objects, &unstructured.Unstructured{Object: item.Object})
+		}
+	}
+
+	for _, extra := range config.TypedSpec().ExtraManifests {
+		// Talos's ExtraManifestController names the Manifest of an entry <priority>-<name>.
+		id := extra.Priority + "-" + extra.Name
+
+		if _, ok := present[id]; !ok {
+			return nil, errors.Wrapf(errBootstrapManifestsIncomplete, "manifest %q is missing", id)
+		}
+	}
+
+	return objects, nil
 }
 
 // nodeStatusOf reads one node's Kubernetes components from its COSI state. The reads are addressed

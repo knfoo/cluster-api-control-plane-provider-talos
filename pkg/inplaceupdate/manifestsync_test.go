@@ -337,6 +337,56 @@ func TestUpdateMachineSyncsBootstrapManifestsAfterARestart(t *testing.T) {
 	g.Expect(syncer.calls).To(Equal(1))
 }
 
+// TestUpdateMachineWaitsForANodeMissingAManifest covers a node that does not hold every manifest of
+// its configuration, as after a configuration change while Talos re-creates its extra manifests. The
+// hook syncs nothing and records nothing until the node holds them all.
+func TestUpdateMachineWaitsForANodeMissingAManifest(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.node = controlPlaneNode()
+	applier.manifestsError = errors.Wrap(errBootstrapManifestsIncomplete, `manifest "99-kube-vip" is missing`)
+
+	syncer := &recordingSyncer{}
+	reader := &syncReader{
+		machines:   []clusterv1.Machine{machine("control-plane-1", "v1.34.0")},
+		kubeconfig: []byte("kubeconfig-of-test-cluster"),
+	}
+
+	handler := fakeHandler(applier, reader)
+	handler.manifestSyncer = syncer
+
+	request := &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.34.0"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", changedConfig),
+		},
+	}
+
+	for range kubernetesComponents {
+		handler.UpdateMachine(context.Background(), request, &runtimehooksv1.UpdateMachineResponse{})
+	}
+
+	waiting := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, waiting)
+
+	g.Expect(waiting.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(waiting.RetryAfterSeconds).To(Equal(int32(DefaultRetryAfterSeconds)))
+	g.Expect(syncer.calls).To(BeZero())
+	g.Expect(reader.synced).To(BeEmpty())
+
+	applier.manifestsError = nil
+
+	done := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), request, done)
+
+	g.Expect(done.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(done.RetryAfterSeconds).To(BeZero())
+	g.Expect(syncer.calls).To(Equal(1))
+	g.Expect(reader.synced).To(Equal("v1.34.0"))
+}
+
 // TestUpdateMachineReportsManifestSyncFailure makes a failing sync visible to Cluster API: the update is not
 // completed with a stale kube-proxy.
 func TestUpdateMachineReportsManifestSyncFailure(t *testing.T) {
