@@ -143,6 +143,30 @@ func TestCanUpdateMachineSetInPlaceForTemplateChange(t *testing.T) {
 	g.Expect(resp.InfrastructureMachineTemplatePatch.Patch).To(BeEmpty())
 }
 
+// TestCanUpdateMachineSetInPlaceForATemplateThatRendersTheSameConfiguration checks a new
+// TalosConfigTemplate whose spec differs but renders the machine configuration the nodes already
+// have: the template is patched, so Cluster API updates the MachineSet in place with nothing to
+// apply instead of reprovisioning its Machines.
+func TestCanUpdateMachineSetInPlaceForATemplateThatRendersTheSameConfiguration(t *testing.T) {
+	g := NewWithT(t)
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+	handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(
+		workerMachineSet("workers", "v1.33.1", "talosconfig-1"),
+		workerMachineSet("workers", "v1.33.1", "talosconfig-2"),
+		talosConfigTemplate("talosconfig-1", baseConfig),
+		talosConfigTemplate("talosconfig-2", baseConfig+"# a comment\n"),
+		infraMachineTemplate("infra-template", "talos-image"),
+	), resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).NotTo(BeEmpty())
+	g.Expect(unmarshalPatch(resp.BootstrapConfigTemplatePatch.Patch)).To(ContainElement(jsonPatchOp{Op: "replace", Path: "/spec/template/spec/data", Value: baseConfig + "# a comment\n"}))
+	g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty())
+}
+
 // TestCanUpdateMachineSetInPlaceForKubernetesVersion checks that a Kubernetes version change
 // of the MachineSet template is patched on the MachineSet itself: the bootstrap template is
 // unchanged, so only spec.template.spec.version is patched.
@@ -480,6 +504,39 @@ func TestCanUpdateMachineWorkerMachineConfigChange(t *testing.T) {
 	g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty())
 	g.Expect(applier.dryRunRuns).To(Equal(1))
 	g.Expect(applier.endpoints).To(ContainElement("10.0.0.2"))
+}
+
+// TestCanUpdateMachineForATalosConfigThatRendersTheSameConfiguration checks that a TalosConfig
+// whose spec differs but renders the machine configuration the node already has is patched, so
+// Cluster API updates the Machine in place with nothing to apply instead of reprovisioning it.
+func TestCanUpdateMachineForATalosConfigThatRendersTheSameConfiguration(t *testing.T) {
+	g := NewWithT(t)
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, clusterMetadata())
+
+	current := machine("worker-1", "v1.33.1")
+	current.Spec.ProviderID = "talos://10.0.0.2"
+
+	desired := machine("worker-1", "v1.33.1")
+	desired.Spec.ProviderID = "talos://10.0.0.2"
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(), &runtimehooksv1.CanUpdateMachineRequest{
+		Current: runtimehooksv1.CanUpdateMachineRequestObjects{
+			Machine:               current,
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", baseConfig),
+		},
+		Desired: runtimehooksv1.CanUpdateMachineRequestObjects{
+			Machine:               desired,
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", baseConfig+"# a comment\n"),
+		},
+	}, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty())
+	g.Expect(unmarshalPatch(resp.BootstrapConfigPatch.Patch)).To(ContainElement(jsonPatchOp{Op: "replace", Path: "/spec/data", Value: baseConfig + "# a comment\n"}))
 }
 
 // TestUpdateMachineWorkerKubernetesVersionUpgradesKubeletOnly checks that the Kubernetes

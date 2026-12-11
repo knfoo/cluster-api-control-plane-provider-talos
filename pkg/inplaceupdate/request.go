@@ -129,6 +129,22 @@ func configPatch(current, desired runtime.RawExtension) ([]byte, error) {
 	return objectPatch(path, currentSpec, desiredSpec)
 }
 
+// configSpecChanged reports whether the TalosConfig or TalosConfigTemplate spec of the desired
+// object differs from the current one.
+func configSpecChanged(current, desired runtime.RawExtension) (bool, error) {
+	currentSpec, _, err := configSpec(current)
+	if err != nil {
+		return false, err
+	}
+
+	desiredSpec, _, err := configSpec(desired)
+	if err != nil {
+		return false, err
+	}
+
+	return !equalJSON(currentSpec, desiredSpec), nil
+}
+
 // infrastructureObject decodes an infrastructure machine or machine template object of a hook
 // request.
 func infrastructureObject(raw runtime.RawExtension) (unstructured.Unstructured, error) {

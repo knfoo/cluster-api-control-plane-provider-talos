@@ -229,7 +229,14 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		}
 	}
 
-	if len(plan.ops) > 0 {
+	// A spec change that renders the configuration the node already has is still patched: without
+	// it Cluster API rolls the Machine out, which reprovisions it.
+	specChanged, err := configSpecChanged(req.Current.BootstrapConfig, req.Desired.BootstrapConfig)
+	if err != nil {
+		return err
+	}
+
+	if len(plan.ops) > 0 || specChanged {
 		patch, err := configPatch(req.Current.BootstrapConfig, req.Desired.BootstrapConfig)
 		if err != nil {
 			return err
@@ -902,7 +909,11 @@ func (h *Handler) planInPlaceUpdate(
 			return inPlacePlan{reason: "the metadata of the machine configuration is not available yet"}, nil
 		}
 
-		return inPlacePlan{reason: "the machine configuration does not change"}, nil
+		// A spec that changes but renders the same machine configuration is an in-place update
+		// with nothing to apply.
+		if equalJSON(currentSpec, desiredSpec) {
+			return inPlacePlan{reason: "the machine configuration does not change"}, nil
+		}
 	}
 
 	return inPlacePlan{ops: ops, config: desiredConfig, versionChange: currentVersion != desiredVersion}, nil

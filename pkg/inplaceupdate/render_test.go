@@ -265,7 +265,8 @@ func TestCanUpdateMachineRolloutForTemplateError(t *testing.T) {
 // renders from the generated machine configuration even when it also carries a data field:
 // the bootstrap provider's reconcileGenerate switch ignores spec.data for a machine type,
 // so the current generated TalosConfig and the same TalosConfig with a different data field
-// render to the same machine configuration and the hook answers Success with no patch.
+// render to the same machine configuration. The spec change is patched with nothing to apply,
+// so the Machine is updated in place instead of reprovisioned.
 func TestCanUpdateMachineGeneratedConfigWinsOverData(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
@@ -285,7 +286,10 @@ func TestCanUpdateMachineGeneratedConfigWinsOverData(t *testing.T) {
 	resp := &runtimehooksv1.CanUpdateMachineResponse{}
 	handler.CanUpdateMachine(context.Background(), canUpdateRequest(current, desired, "talos-image", "v1.33.1", "v1.33.1"), resp)
 
-	expectNoInPlaceUpdate(g, resp, applier)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(unmarshalPatch(resp.BootstrapConfigPatch.Patch)).To(ContainElement(jsonPatchOp{Op: "add", Path: "/spec/data", Value: changedConfig}))
+	g.Expect(resp.MachinePatch.Patch).To(BeEmpty())
+	g.Expect(resp.InfrastructureMachinePatch.Patch).To(BeEmpty())
 }
 
 // TestUpdateMachineIdempotentGeneratedConfig checks UpdateMachine with a generated machine

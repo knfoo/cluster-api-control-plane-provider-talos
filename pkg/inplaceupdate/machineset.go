@@ -183,7 +183,14 @@ func (h *Handler) machineSetMachines(ctx context.Context, req *runtimehooksv1.Ca
 // Kubernetes version of the MachineSet template. A machine set with a Machine that never approved the
 // configuration gets no patch at all.
 func patchMachineSet(h *Handler, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse, operations int, versionChange bool, infrastructure []byte) error {
-	if operations > 0 {
+	// A spec change that renders the configuration the nodes already have is still patched:
+	// without it Cluster API rolls the MachineSet out, which reprovisions its Machines.
+	specChanged, err := configSpecChanged(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
+	if err != nil {
+		return err
+	}
+
+	if operations > 0 || specChanged {
 		patch, err := configPatch(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
 		if err != nil {
 			return err
