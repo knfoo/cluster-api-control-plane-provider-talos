@@ -180,6 +180,22 @@ func (h *Handler) canUpdateMachine(ctx context.Context, req *runtimehooksv1.CanU
 		return refuse(plan.reason)
 	}
 
+	if plan.unchanged {
+		if len(infrastructure) == 0 {
+			return refuse(unchangedConfigReason)
+		}
+
+		// Only the image the host was provisioned from changes, so the node has nothing to apply.
+		resp.InfrastructureMachinePatch = runtimehooksv1.Patch{
+			PatchType: runtimehooksv1.JSONPatchType,
+			Patch:     infrastructure,
+		}
+
+		h.log.Info("machine can be updated in place", "machine", machine, "operations", 0, "version", req.Desired.Machine.Spec.Version)
+
+		return nil
+	}
+
 	endpoint, applier, err := h.node(ctx, req.Desired.Machine)
 	if err != nil {
 		return err
@@ -799,6 +815,10 @@ func (h *Handler) installerUpgrade(ctx context.Context, config []byte, machine c
 }
 
 // inPlacePlan is what the pipeline the CanUpdate hooks share computes for a request.
+// unchangedConfigReason refuses a change that is neither in the machine configuration nor in a
+// provisioning-only infrastructure field, so it is somewhere the hooks cannot patch.
+const unchangedConfigReason = "the machine configuration does not change"
+
 type inPlacePlan struct {
 	// ops is the machine configuration diff between the current and the desired object.
 	ops []jsonPatchOp
@@ -814,6 +834,10 @@ type inPlacePlan struct {
 
 	// versionChange is true when the Kubernetes version changes.
 	versionChange bool
+
+	// unchanged is true when the TalosConfig or TalosConfigTemplate spec is the same, so the update
+	// has nothing to apply unless a provisioning-only infrastructure field changes.
+	unchanged bool
 }
 
 // planInPlaceUpdate is the pipeline both CanUpdate hooks share: it decodes the machine configuration
@@ -912,7 +936,7 @@ func (h *Handler) planInPlaceUpdate(
 		// A spec that changes but renders the same machine configuration is an in-place update
 		// with nothing to apply.
 		if equalJSON(currentSpec, desiredSpec) {
-			return inPlacePlan{reason: "the machine configuration does not change"}, nil
+			return inPlacePlan{unchanged: true}, nil
 		}
 	}
 

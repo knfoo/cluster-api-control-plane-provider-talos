@@ -105,6 +105,10 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 			return refuse(plan.reason)
 		}
 
+		if plan.unchanged && len(infrastructure) == 0 {
+			return refuse(unchangedConfigReason)
+		}
+
 		return patchMachineSet(h, req, resp, len(plan.ops), plan.versionChange, infrastructure)
 	}
 
@@ -124,6 +128,10 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 
 		if plan.reason != "" {
 			return refuse(plan.reason)
+		}
+
+		if plan.unchanged && len(infrastructure) == 0 {
+			return refuse(unchangedConfigReason)
 		}
 
 		if len(plan.ops) == 0 {

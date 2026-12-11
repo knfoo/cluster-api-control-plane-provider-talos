@@ -50,8 +50,8 @@ func metal3MachineTemplateSpec(version, dataTemplate string) map[string]any {
 }
 
 // TestCanUpdateMachineProvisioningOnlyInfrastructureFields checks that a change of the disk image of a
-// Metal3Machine is patched together with a change the node applies in place, and that it rolls the
-// Machine out on its own or together with any other infrastructure change.
+// Metal3Machine is patched in place, on its own or together with a change the node applies in place,
+// and that it rolls the Machine out together with any other infrastructure change.
 func TestCanUpdateMachineProvisioningOnlyInfrastructureFields(t *testing.T) {
 	g := NewWithT(t)
 
@@ -63,6 +63,8 @@ func TestCanUpdateMachineProvisioningOnlyInfrastructureFields(t *testing.T) {
 		kind           string
 		desiredInfra   map[string]any
 		inPlace        bool
+		// configUnchanged is an image change alone: only the infrastructure object is patched.
+		configUnchanged bool
 	}{
 		{
 			name:           "with a Talos upgrade",
@@ -92,12 +94,14 @@ func TestCanUpdateMachineProvisioningOnlyInfrastructureFields(t *testing.T) {
 			inPlace:        true,
 		},
 		{
-			name:           "alone",
-			current:        talosConfig("talosconfig-1", baseConfig),
-			desired:        talosConfig("talosconfig-1", baseConfig),
-			desiredVersion: "v1.33.1",
-			kind:           "Metal3Machine",
-			desiredInfra:   metal3MachineSpec("v1.14.5", "data"),
+			name:            "alone",
+			current:         talosConfig("talosconfig-1", baseConfig),
+			desired:         talosConfig("talosconfig-1", baseConfig),
+			desiredVersion:  "v1.33.1",
+			kind:            "Metal3Machine",
+			desiredInfra:    metal3MachineSpec("v1.14.5", "data"),
+			inPlace:         true,
+			configUnchanged: true,
 		},
 		{
 			name:           "with another Metal3Machine field",
@@ -141,7 +145,7 @@ func TestCanUpdateMachineProvisioningOnlyInfrastructureFields(t *testing.T) {
 				return
 			}
 
-			g.Expect(resp.BootstrapConfigPatch.IsDefined() || resp.MachinePatch.IsDefined()).To(BeTrue())
+			g.Expect(resp.BootstrapConfigPatch.IsDefined() || resp.MachinePatch.IsDefined()).To(Equal(!test.configUnchanged))
 			g.Expect(resp.InfrastructureMachinePatch.PatchType).To(Equal(runtimehooksv1.JSONPatchType))
 			g.Expect(unmarshalPatch(resp.InfrastructureMachinePatch.Patch)).To(Equal([]jsonPatchOp{
 				{Op: "replace", Path: "/spec/image", Value: metal3Image("v1.14.5")},
@@ -151,8 +155,9 @@ func TestCanUpdateMachineProvisioningOnlyInfrastructureFields(t *testing.T) {
 }
 
 // TestCanUpdateMachineSetProvisioningOnlyInfrastructureFields checks that a new Metal3MachineTemplate
-// that changes only the disk image is patched together with a change the nodes apply in place, and
-// that it rolls the MachineSet out on its own or together with any other infrastructure change.
+// that changes only the disk image is patched in place, on its own or together with a change the
+// nodes apply in place, and that it rolls the MachineSet out together with any other infrastructure
+// change.
 func TestCanUpdateMachineSetProvisioningOnlyInfrastructureFields(t *testing.T) {
 	g := NewWithT(t)
 
@@ -164,6 +169,8 @@ func TestCanUpdateMachineSetProvisioningOnlyInfrastructureFields(t *testing.T) {
 		kind           string
 		desiredInfra   map[string]any
 		inPlace        bool
+		// configUnchanged is an image change alone: only the infrastructure object is patched.
+		configUnchanged bool
 	}{
 		{
 			name:           "with a Talos upgrade",
@@ -193,12 +200,14 @@ func TestCanUpdateMachineSetProvisioningOnlyInfrastructureFields(t *testing.T) {
 			inPlace:        true,
 		},
 		{
-			name:           "alone",
-			current:        baseConfig,
-			desired:        baseConfig,
-			desiredVersion: "v1.33.1",
-			kind:           "Metal3MachineTemplate",
-			desiredInfra:   metal3MachineTemplateSpec("v1.14.5", "data"),
+			name:            "alone",
+			current:         baseConfig,
+			desired:         baseConfig,
+			desiredVersion:  "v1.33.1",
+			kind:            "Metal3MachineTemplate",
+			desiredInfra:    metal3MachineTemplateSpec("v1.14.5", "data"),
+			inPlace:         true,
+			configUnchanged: true,
 		},
 		{
 			name:           "with another Metal3MachineTemplate field",
@@ -258,7 +267,7 @@ func TestCanUpdateMachineSetProvisioningOnlyInfrastructureFields(t *testing.T) {
 				return
 			}
 
-			g.Expect(resp.BootstrapConfigTemplatePatch.IsDefined() || resp.MachineSetPatch.IsDefined()).To(BeTrue())
+			g.Expect(resp.BootstrapConfigTemplatePatch.IsDefined() || resp.MachineSetPatch.IsDefined()).To(Equal(!test.configUnchanged))
 			g.Expect(resp.InfrastructureMachineTemplatePatch.PatchType).To(Equal(runtimehooksv1.JSONPatchType))
 			g.Expect(unmarshalPatch(resp.InfrastructureMachineTemplatePatch.Patch)).To(Equal([]jsonPatchOp{
 				{Op: "replace", Path: "/spec/template/spec/image", Value: metal3Image("v1.14.5")},
