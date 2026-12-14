@@ -132,10 +132,10 @@ func TestCanUpdateMachineRendersGeneratedConfig(t *testing.T) {
 	expectNoInPlaceUpdate(g, resp, applier)
 }
 
-// TestCanUpdateMachineRolloutWithoutClusterAccess checks that a generated TalosConfig is answered with Success
-// and no patch when the manager's metadata reader cannot find the cluster: it cannot generate the machine
-// configuration, so Cluster API rolls the Machine out.
-func TestCanUpdateMachineRolloutWithoutClusterAccess(t *testing.T) {
+// TestCanUpdateMachineFailsWithoutClusterAccess checks that the hook fails for a generated TalosConfig when the
+// manager's metadata reader cannot find the cluster: it cannot generate the machine configuration, so Cluster
+// API retries instead of rolling the Machine out.
+func TestCanUpdateMachineFailsWithoutClusterAccess(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
 	handler := fakeHandler(applier, &fakeMetadata{})
@@ -145,7 +145,7 @@ func TestCanUpdateMachineRolloutWithoutClusterAccess(t *testing.T) {
 	resp := &runtimehooksv1.CanUpdateMachineResponse{}
 	handler.CanUpdateMachine(context.Background(), canUpdateRequest(config, config, "talos-image", "v1.33.1", "v1.33.1"), resp)
 
-	expectNoInPlaceUpdate(g, resp, applier)
+	expectHookFailure(g, resp, applier)
 }
 
 // TestCanUpdateMachineRendersMetadata checks that a metadataFrom TalosConfig renders its
@@ -198,11 +198,11 @@ func TestCanUpdateMachineRendersClusterWithoutMetadata(t *testing.T) {
 	g.Expect(resp.BootstrapConfigPatch.Patch).NotTo(BeEmpty())
 }
 
-// TestCanUpdateMachineRolloutForMetadataNotYetAvailable checks the two-phase bootstrap of
+// TestCanUpdateMachineFailsForMetadataNotYetAvailable checks the two-phase bootstrap of
 // Metal3/CAPM3: the metadata claim is created after the bootstrap data, so while the
-// metadata secret is missing the extension renders the same template-free configuration
-// the bootstrap provider writes in phase 1 and the Machine rolls out.
-func TestCanUpdateMachineRolloutForMetadataNotYetAvailable(t *testing.T) {
+// metadata secret is missing the machine configuration is not known. The hook fails, and
+// Cluster API retries until the secret is there instead of reprovisioning the host.
+func TestCanUpdateMachineFailsForMetadataNotYetAvailable(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
 	handler := fakeHandler(applier, clusterMetadata())
@@ -217,7 +217,35 @@ func TestCanUpdateMachineRolloutForMetadataNotYetAvailable(t *testing.T) {
 	resp := &runtimehooksv1.CanUpdateMachineResponse{}
 	handler.CanUpdateMachine(context.Background(), canUpdateRequest(config, config, "talos-image", "v1.33.1", "v1.33.1"), resp)
 
-	expectNoInPlaceUpdate(g, resp, applier)
+	expectHookFailure(g, resp, applier)
+}
+
+// TestCanUpdateMachineFailsForAChangeWhileTheMetadataIsPending checks a change of the strategic patches while
+// the metadata secret is missing: the rendering leaves the templated patches out, so it is not the machine
+// configuration and is not DryRun.
+func TestCanUpdateMachineFailsForAChangeWhileTheMetadataIsPending(t *testing.T) {
+	g := NewWithT(t)
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, clusterMetadata())
+
+	metadataConfig := func(patches ...string) runtime.RawExtension {
+		return talosConfigRaw("talosconfig-1", map[string]any{
+			"talosVersion":     "v1.14.0",
+			"generateType":     "controlplane",
+			"metadataFrom":     map[string]any{"infrastructureMachine": map[string]any{}},
+			"strategicPatches": patches,
+		})
+	}
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(), canUpdateRequest(
+		metadataConfig(hostnamePatch),
+		metadataConfig(hostnamePatch, "machine:\n  network:\n    hostname: control-plane-2\n"),
+		"talos-image", "v1.33.1", "v1.33.1",
+	), resp)
+
+	expectHookFailure(g, resp, applier)
+	g.Expect(resp.Message).To(ContainSubstring("the metadata of the machine configuration is not available yet"))
 }
 
 // TestCanUpdateMachineRendersStrategicPatchesOnData checks that strategic patches on a
@@ -243,9 +271,9 @@ func TestCanUpdateMachineRendersStrategicPatchesOnData(t *testing.T) {
 	g.Expect(applier.dryRunRuns).To(Equal(1))
 }
 
-// TestCanUpdateMachineRolloutForTemplateError checks that a strategic patch that cannot be rendered gets no
-// patch: the extension does not guess a machine configuration, so Cluster API rolls the Machine out.
-func TestCanUpdateMachineRolloutForTemplateError(t *testing.T) {
+// TestCanUpdateMachineFailsForTemplateError checks that the hook fails for a strategic patch that cannot be
+// rendered: the extension does not guess a machine configuration, and a refusal would reprovision the host.
+func TestCanUpdateMachineFailsForTemplateError(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
 	handler := fakeHandler(applier, clusterMetadata())
@@ -258,7 +286,34 @@ func TestCanUpdateMachineRolloutForTemplateError(t *testing.T) {
 	resp := &runtimehooksv1.CanUpdateMachineResponse{}
 	handler.CanUpdateMachine(context.Background(), canUpdateRequest(current, desired, "talos-image", "v1.33.1", "v1.33.1"), resp)
 
-	expectNoInPlaceUpdate(g, resp, applier)
+	expectHookFailure(g, resp, applier)
+}
+
+// TestCanUpdateMachineFailsForAMissingMetadataKey checks a template that reads a key the metadata secret of the
+// machine does not have yet, as when a key is added to the host after the machine was provisioned. The hook
+// fails until the infrastructure provider writes the key, instead of reprovisioning the host.
+func TestCanUpdateMachineFailsForAMissingMetadataKey(t *testing.T) {
+	g := NewWithT(t)
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, clusterMetadata().withMetadata("infra-machine-metadata", "hostname: control-plane-1\n"))
+
+	metadataConfig := func(patch string) runtime.RawExtension {
+		return talosConfigRaw("talosconfig-1", map[string]any{
+			"talosVersion":     "v1.14.0",
+			"generateType":     "controlplane",
+			"metadataFrom":     map[string]any{"infrastructureMachine": map[string]any{}},
+			"strategicPatches": []string{patch},
+		})
+	}
+
+	current := metadataConfig(hostnamePatch)
+	desired := metadataConfig("machine:\n  network:\n    hostname: {{ .hostname }}-{{ .cacheDiskWWID }}\n")
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(), canUpdateRequest(current, desired, "talos-image", "v1.33.1", "v1.33.1"), resp)
+
+	expectHookFailure(g, resp, applier)
+	g.Expect(resp.Message).To(ContainSubstring("cacheDiskWWID"))
 }
 
 // TestCanUpdateMachineGeneratedConfigWinsOverData checks that a TalosConfig with a generateType

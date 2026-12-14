@@ -291,7 +291,7 @@ func (h *Handler) machineConfigBase(ctx context.Context, spec cabptv1beta1.Talos
 }
 
 // clusterSecretsBundle reads the Talos secrets bundle the bootstrap provider generated for the
-// cluster. Without a bundle the machine configuration cannot be rendered and the machine rolls out.
+// cluster. Without a bundle the machine configuration cannot be rendered and the hook fails.
 func (h *Handler) clusterSecretsBundle(ctx context.Context, cluster *clusterv1.Cluster, namespace string) (*secrets.Bundle, error) {
 	name := secretsBundleSecretName(cluster.Name)
 

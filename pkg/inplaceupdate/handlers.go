@@ -819,6 +819,9 @@ func (h *Handler) installerUpgrade(ctx context.Context, config []byte, machine c
 // provisioning-only infrastructure field, so it is somewhere the hooks cannot patch.
 const unchangedConfigReason = "the machine configuration does not change"
 
+// errMetadataPending is returned while the metadata secret a TalosConfig reads does not exist yet.
+var errMetadataPending = errors.New("the metadata of the machine configuration is not available yet")
+
 type inPlacePlan struct {
 	// ops is the machine configuration diff between the current and the desired object.
 	ops []jsonPatchOp
@@ -845,8 +848,9 @@ type inPlacePlan struct {
 // the bootstrap provider builds it, diffs it and runs the reboot guard.
 //
 // The machine configuration of a TalosConfig is not its spec: it is the base configuration with the
-// configuration and strategic patches applied. A configuration the hooks cannot render is answered
-// with Success and no patch, which makes Cluster API roll the Machine out.
+// configuration and strategic patches applied. A configuration the hooks cannot render, or not yet,
+// is an error: Cluster API caches a refusal and replaces the Machines, which reprovisions their hosts,
+// while it retries a failed hook.
 func (h *Handler) planInPlaceUpdate(
 	ctx context.Context,
 	current, desired runtime.RawExtension,
@@ -870,12 +874,18 @@ func (h *Handler) planInPlaceUpdate(
 
 	currentConfig, currentMetadataPending, err := h.renderMachineConfig(ctx, currentSpec, currentMachine)
 	if err != nil {
-		return inPlacePlan{reason: err.Error()}, nil
+		return inPlacePlan{}, errors.Wrapf(err, "rendering the current machine configuration of machine %q", currentMachine.Name)
 	}
 
 	desiredConfig, desiredMetadataPending, err := h.renderMachineConfig(ctx, desiredSpec, desiredMachine)
 	if err != nil {
-		return inPlacePlan{reason: err.Error()}, nil
+		return inPlacePlan{}, errors.Wrapf(err, "rendering the desired machine configuration of machine %q", desiredMachine.Name)
+	}
+
+	// A rendering with pending metadata leaves out the strategic patches that still contain a
+	// template expression, so it is not the machine configuration of the machine.
+	if currentMetadataPending || desiredMetadataPending {
+		return inPlacePlan{}, errors.Wrapf(errMetadataPending, "machine %q", desiredMachine.Name)
 	}
 
 	ops, err := configDiff(currentConfig, desiredConfig)
@@ -927,12 +937,6 @@ func (h *Handler) planInPlaceUpdate(
 	}
 
 	if len(ops) == 0 && currentVersion == desiredVersion {
-		// A rendering with pending metadata leaves out the strategic patches that still contain a
-		// template expression, so the configurations only look equal.
-		if currentMetadataPending || desiredMetadataPending {
-			return inPlacePlan{reason: "the metadata of the machine configuration is not available yet"}, nil
-		}
-
 		// A spec that changes but renders the same machine configuration is an in-place update
 		// with nothing to apply.
 		if equalJSON(currentSpec, desiredSpec) {

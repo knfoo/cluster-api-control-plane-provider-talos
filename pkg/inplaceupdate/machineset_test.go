@@ -683,7 +683,8 @@ type machineSetNodes struct {
 }
 
 type machineSetNode struct {
-	name string
+	name     string
+	deleting bool
 	// infrastructureRef is the name of the infrastructure machine of the Machine, which is what
 	// metadataFrom.infrastructureMachine derives its metadata secret name from.
 	infrastructureRef string
@@ -708,13 +709,19 @@ func (f *machineSetNodes) MachineSetMachines(_ context.Context, _, _ string) ([]
 // its infrastructure provider gave it: metadataFrom.infrastructureMachine derives the name of its
 // metadata secret from that reference.
 func nodeMachine(node machineSetNode) clusterv1.Machine {
-	return clusterv1.Machine{
+	machine := clusterv1.Machine{
 		ObjectMeta: metav1.ObjectMeta{Name: node.name, Namespace: "default"},
 		Spec: clusterv1.MachineSpec{
 			ClusterName:       "test-cluster",
 			InfrastructureRef: clusterv1.ContractVersionedObjectReference{APIGroup: "infrastructure.cluster.x-k8s.io", Kind: "TalosInfraMachine", Name: node.infrastructureRef},
 		},
 	}
+
+	if node.deleting {
+		machine.DeletionTimestamp = &metav1.Time{Time: time.Unix(1, 0)}
+	}
+
+	return machine
 }
 
 func (f *machineSetNodes) MachineAddresses(_ context.Context, _, name string) ([]clusterv1.MachineAddress, error) {
@@ -739,16 +746,16 @@ func TestCanUpdateMachineSetDryRunsTheMachineConfigurationAgainstItsNodes(t *tes
 
 	for _, test := range []struct {
 		name      string
-		refuses   string
+		immediate bool
 		reboot    bool
 		wantPatch bool
 	}{
 		{name: "the node applies machine/env with mode NO_REBOOT", wantPatch: true},
 		{name: "the node needs a reboot for machine/env", reboot: true, wantPatch: false},
-		{name: "the node refuses machine/env in immediate mode", refuses: "rpc error: code = InvalidArgument desc = this config change can't be applied in immediate mode", wantPatch: false},
+		{name: "the node refuses machine/env in immediate mode", immediate: true, wantPatch: false},
 	} {
 		applier := newFakeApplier()
-		applier.refuses = test.refuses
+		applier.immediateRefusal = test.immediate
 		applier.alwaysReboot = test.reboot
 
 		nodes := &machineSetNodes{
@@ -784,11 +791,10 @@ func TestCanUpdateMachineSetDryRunsTheMachineConfigurationAgainstItsNodes(t *tes
 	}
 }
 
-// TestCanUpdateMachineSetPatchesWithoutALiveMachine checks the two cases in which no node can
-// be asked and the hook still patches the template: a machine set with no Machines has no
-// node to refuse the change - the patch only changes the template the next Machines are built
-// from - and an extension started without --kubeconfig has no reader for the Machines of the
-// machine set, exactly like the other optional capabilities of the metadata reader.
+// TestCanUpdateMachineSetPatchesWithoutALiveMachine checks the case in which no node can be
+// asked and the hook still patches the template: an extension started without --kubeconfig has
+// no reader for the Machines of the machine set, exactly like the other optional capabilities of
+// the metadata reader.
 func TestCanUpdateMachineSetPatchesWithoutALiveMachine(t *testing.T) {
 	g := NewWithT(t)
 
@@ -796,7 +802,6 @@ func TestCanUpdateMachineSetPatchesWithoutALiveMachine(t *testing.T) {
 		name     string
 		metadata MetadataReader
 	}{
-		{name: "the machine set has no machines", metadata: &machineSetNodes{fakeMetadata: clusterMetadata()}},
 		{name: "the extension has no reader for the machines of the machine set", metadata: clusterMetadata()},
 	} {
 		applier := newFakeApplier()
@@ -817,11 +822,11 @@ func TestCanUpdateMachineSetPatchesWithoutALiveMachine(t *testing.T) {
 	}
 }
 
-// TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun checks that an in-place update nobody DryRunned is not
-// approved: when the Machines of the machine set cannot be read, or when none of them can be reached, the hook
-// returns no patch and Cluster API rolls the MachineSet out, because no node was asked whether it accepts the
-// machine configuration with mode ApplyConfigurationRequest_NO_REBOOT.
-func TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun(t *testing.T) {
+// TestCanUpdateMachineSetFailsWhenNoNodeIsDryRun checks that an in-place update nobody DryRunned is not
+// approved: when the Machines of the machine set cannot be read, are not found, or cannot be reached, no node
+// was asked whether it accepts the machine configuration with mode ApplyConfigurationRequest_NO_REBOOT. The
+// hook fails and Cluster API retries; a refusal would replace every Machine of the set.
+func TestCanUpdateMachineSetFailsWhenNoNodeIsDryRun(t *testing.T) {
 	g := NewWithT(t)
 
 	for _, test := range []struct {
@@ -831,6 +836,17 @@ func TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun(t *testing.T) {
 		{
 			name:     "the machines of the machine set cannot be read",
 			metadata: &machineSetNodes{fakeMetadata: clusterMetadata(), err: errors.New("the management cluster did not answer")},
+		},
+		{
+			name:     "no machines of the machine set are found",
+			metadata: &machineSetNodes{fakeMetadata: clusterMetadata()},
+		},
+		{
+			name: "every machine of the machine set is being deleted",
+			metadata: &machineSetNodes{
+				fakeMetadata: clusterMetadata(),
+				machines:     []machineSetNode{{name: "worker-1", deleting: true, addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}}},
+			},
 		},
 		{
 			name: "no machine of the machine set has an address",
@@ -855,7 +871,7 @@ func TestCanUpdateMachineSetRollsOutWhenNoNodeIsDryRun(t *testing.T) {
 			infraMachineTemplate("infra-template", "talos-image"),
 		), resp)
 
-		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.name)
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure), test.name)
 		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty(), test.name)
 		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
 		g.Expect(applier.dryRunRuns).To(BeZero(), test.name)
@@ -920,12 +936,12 @@ func (silentApplier) BootstrapManifests(ctx context.Context, _ string) ([]*unstr
 	return nil, errors.New("the node did not answer")
 }
 
-// TestCanUpdateMachineSetRefusesAnUnreachableNodeInsideTheHookTimeout checks that the work of one
+// TestCanUpdateMachineSetFailsForAnUnreachableNodeInsideTheHookTimeout checks that the work of one
 // hook request is bounded by the timeout Cluster API calls the hook with: the runtime client puts the
 // timeout of the handler registration in the deadline of the request context, and the Talos calls of
-// the request end inside that deadline. A node that never answers then delivers the refusal of the
-// MachineSet, Success with no patch, inside the deadline.
-func TestCanUpdateMachineSetRefusesAnUnreachableNodeInsideTheHookTimeout(t *testing.T) {
+// the request end inside that deadline. A node that never answers then fails the hook inside the
+// deadline, and Cluster API retries.
+func TestCanUpdateMachineSetFailsForAnUnreachableNodeInsideTheHookTimeout(t *testing.T) {
 	g := NewWithT(t)
 
 	nodes := &machineSetNodes{
@@ -951,7 +967,7 @@ func TestCanUpdateMachineSetRefusesAnUnreachableNodeInsideTheHookTimeout(t *test
 		infraMachineTemplate("infra-template", "talos-image"),
 	), resp)
 
-	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
 	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
 	g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty())
 	g.Expect(ctx.Err()).To(BeNil(), "the hook answered while the caller was still waiting for it")
@@ -1048,13 +1064,14 @@ func TestCanUpdateMachineSetRendersTheMachineConfigurationOfEachMachine(t *testi
 	}
 }
 
-// TestCanUpdateMachineSetRollsOutWhileTheMetadataIsPending checks the two phases of the Metal3/CAPM3
+// TestCanUpdateMachineSetFailsWhileTheMetadataIsPending checks the two phases of the Metal3/CAPM3
 // bootstrap: the metadata secret an infrastructure machine points at is created after the bootstrap
 // data, so a Machine of the machine set whose metadata secret does not exist yet has a machine
 // configuration nobody knows. The hook then approves no configuration that leaves the templated
 // patches out, and it never answers that the machine configuration does not change: the change is
-// unknown, not absent. Cluster API rolls the machine set out instead.
-func TestCanUpdateMachineSetRollsOutWhileTheMetadataIsPending(t *testing.T) {
+// unknown, not absent. The hook fails, and Cluster API retries until the secret is there: a refusal
+// would replace every Machine of the set, not only the one still being provisioned.
+func TestCanUpdateMachineSetFailsWhileTheMetadataIsPending(t *testing.T) {
 	g := NewWithT(t)
 
 	for _, test := range []struct {
@@ -1088,8 +1105,8 @@ func TestCanUpdateMachineSetRollsOutWhileTheMetadataIsPending(t *testing.T) {
 		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
 		handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(current, desired, currentTemplate, desiredTemplate, infraMachineTemplate("infra-template", "talos-image")), resp)
 
-		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.name)
-		g.Expect(resp.Message).To(BeEmpty(), test.name)
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure), test.name)
+		g.Expect(resp.Message).To(ContainSubstring("the metadata of the machine configuration is not available yet"), test.name)
 		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty(), test.name)
 		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
 
@@ -1105,16 +1122,62 @@ func TestCanUpdateMachineSetRollsOutWhileTheMetadataIsPending(t *testing.T) {
 			}
 
 			plan, err := handler.planInPlaceUpdate(context.Background(), currentTemplate, desiredTemplate, machineOfSet(current, nodeMachine(node)), machineOfSet(desired, nodeMachine(node)))
-			g.Expect(err).ToNot(HaveOccurred(), test.name)
 
 			if machineMetadata != nil {
+				g.Expect(err).ToNot(HaveOccurred(), test.name)
 				g.Expect(plan.reason).To(BeEmpty(), test.name+": the machine "+node.name+" has its metadata, so its configuration can be updated in place")
 
 				continue
 			}
 
-			g.Expect(plan.reason).NotTo(ContainSubstring("the machine configuration does not change"), test.name+": the metadata of machine "+node.name+" is not available yet")
-			g.Expect(plan.reason).To(ContainSubstring("the metadata of the machine configuration is not available yet"), test.name)
+			g.Expect(err).To(MatchError(errMetadataPending), test.name+": the metadata of machine "+node.name+" is not available yet")
+			g.Expect(plan.unchanged).To(BeFalse(), test.name)
 		}
 	}
+}
+
+// TestCanUpdateMachineSetFromTheTemplateRollsOutWhileTheMetadataIsPending checks a handler without a reader of
+// the Machines: it plans the machine set from its template, which has no metadata secret, so the machine
+// configuration is not known. With no node to update the hook refuses, and Cluster API rolls the set out.
+func TestCanUpdateMachineSetFromTheTemplateRollsOutWhileTheMetadataIsPending(t *testing.T) {
+	g := NewWithT(t)
+
+	current, desired := workerMachineSet("workers", "v1.33.1", "talosconfig-1"), workerMachineSet("workers", "v1.33.1", "talosconfig-2")
+	currentTemplate, desiredTemplate := metadataTemplate("talosconfig-1", map[string]string{"tag": "first"}), metadataTemplate("talosconfig-2", map[string]string{"tag": "second"})
+
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+	handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(current, desired, currentTemplate, desiredTemplate, infraMachineTemplate("infra-template", "talos-image")), resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
+	g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty())
+	g.Expect(applier.dryRunRuns).To(BeZero())
+}
+
+// TestCanUpdateMachineSetSkipsMachinesBeingDeleted checks that a Machine being deleted, whose metadata secret
+// may be gone, does not hold the in-place update of the other Machines of its set.
+func TestCanUpdateMachineSetSkipsMachinesBeingDeleted(t *testing.T) {
+	g := NewWithT(t)
+
+	current, desired := workerMachineSet("workers", "v1.33.1", "talosconfig-1"), workerMachineSet("workers", "v1.33.1", "talosconfig-2")
+	currentTemplate, desiredTemplate := metadataTemplate("talosconfig-1", map[string]string{"tag": "first"}), metadataTemplate("talosconfig-2", map[string]string{"tag": "second"})
+
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, &machineSetNodes{
+		fakeMetadata: clusterMetadata().withMetadata("infra-worker-1-metadata", "hostname: worker-1\n"),
+		machines: []machineSetNode{
+			{name: "worker-1", infrastructureRef: "infra-worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+			{name: "worker-2", infrastructureRef: "infra-worker-2", deleting: true, addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.6"}}},
+		},
+	})
+
+	resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+	handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(current, desired, currentTemplate, desiredTemplate, infraMachineTemplate("infra-template", "talos-image")), resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), resp.Message)
+	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).NotTo(BeEmpty())
+	g.Expect(applier.endpoints).To(ConsistOf("10.0.0.5"))
 }

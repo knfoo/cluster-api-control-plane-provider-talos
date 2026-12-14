@@ -13,14 +13,15 @@
 //
 // The request carries no Machine objects, so the machine configuration is rendered for the live
 // Machines of the set, each with its own metadata secret, and every one of them must accept the
-// configuration with mode ApplyConfigurationRequest_NO_REBOOT. A MachineSet without Machines is
-// planned from its template.
+// configuration with mode ApplyConfigurationRequest_NO_REBOOT. A handler without a reader of the
+// Machines plans a MachineSet from its template.
 package inplaceupdate
 
 import (
 	"context"
 	"fmt"
 
+	"github.com/pkg/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
@@ -39,7 +40,8 @@ func (h *Handler) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 }
 
 // canUpdateMachineSet plans the in-place update of a MachineSet. A refusal is Success with no patch,
-// which makes Cluster API roll the MachineSet out; only a failure of the hook is returned as an error.
+// which makes Cluster API roll the MachineSet out and replace every Machine of it; a change the hook
+// cannot decide yet is returned as an error, which Cluster API retries.
 func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse) error {
 	machineSet := req.Current.MachineSet.Name
 
@@ -90,13 +92,18 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 	// the set.
 	machines, err := h.machineSetMachines(ctx, req)
 	if err != nil {
-		return refuse(err.Error())
+		return err
 	}
 
 	if len(machines) == 0 {
-		// There is no Machine to render the machine configuration for, so the template describes it
-		// and there is no node to ask.
+		// Without a reader of the Machines the template describes the machine configuration, and
+		// there is no node to ask.
 		plan, err := h.planInPlaceUpdate(ctx, req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate, templateMachine(req.Current.MachineSet), templateMachine(req.Desired.MachineSet))
+		if errors.Is(err, errMetadataPending) {
+			// A template has no metadata secret, and without Machines there is no host to wipe.
+			return refuse(err.Error())
+		}
+
 		if err != nil {
 			return err
 		}
@@ -141,15 +148,15 @@ func (h *Handler) canUpdateMachineSet(ctx context.Context, req *runtimehooksv1.C
 		}
 
 		// The node DryRun is the authoritative reboot check: a Machine whose node cannot be reached
-		// or does not answer has not approved the configuration, so the set is not updated in place.
+		// or does not answer has not approved the configuration yet, so the hook fails and is retried.
 		endpoint, applier, err := h.node(ctx, machine)
 		if err != nil {
-			return refuse(fmt.Sprintf("machine %q of the machine set %q cannot be reached for the DryRun of its machine configuration: %v", machine.Name, machineSet, err))
+			return errors.Wrapf(err, "machine %q of the machine set %q cannot be reached for the DryRun of its machine configuration", machine.Name, machineSet)
 		}
 
 		reason, err := h.dryRunReason(ctx, applier, endpoint, plan.config)
 		if err != nil {
-			return refuse(fmt.Sprintf("machine %q of the machine set does not answer the DryRun of its machine configuration: %v", machine.Name, err))
+			return errors.Wrapf(err, "machine %q of the machine set %q does not answer the DryRun of its machine configuration", machine.Name, machineSet)
 		}
 
 		if reason != "" {
@@ -180,11 +187,26 @@ func (h *Handler) machineSetMachines(ctx context.Context, req *runtimehooksv1.Ca
 		return nil, fmt.Errorf("the machines of the machine set %q cannot be read, so its machine configuration cannot be rendered: %v", machineSet, err)
 	}
 
+	// Cluster API asks only about a machine set with replicas, so a machine set without Machines is
+	// a stale read, and a refusal would replace the Machines it does have.
 	if len(machines) == 0 {
-		h.log.Info("the machine set has no machines, so its machine configuration is rendered from the template", "machineSet", machineSet)
+		return nil, fmt.Errorf("no machines of the machine set %q are found", machineSet)
 	}
 
-	return machines, nil
+	// A Machine being deleted is not updated, and its metadata secret may be gone already.
+	live := make([]clusterv1.Machine, 0, len(machines))
+
+	for _, machine := range machines {
+		if machine.DeletionTimestamp.IsZero() {
+			live = append(live, machine)
+		}
+	}
+
+	if len(live) == 0 {
+		return nil, fmt.Errorf("every machine of the machine set %q is being deleted", machineSet)
+	}
+
+	return live, nil
 }
 
 // patchMachineSet patches the TalosConfigTemplate carrying the machine configuration and the

@@ -76,9 +76,6 @@ type fakeApplier struct {
 	// dryRunConfigs records the machine configuration each DryRun was asked about, so a test can
 	// check which configuration a hook planned for a node.
 	dryRunConfigs []string
-	// refuses stands in for an older Talos release that rejects a configuration in
-	// Talos v1.12.
-	refuses string
 	// immediateRefusal makes the node answer the ApplyConfiguration request the way Talos
 	// before v1.14 does: the request fails with gRPC status InvalidArgument and the message
 	// "this config change can't be applied in immediate mode". The fake reports it through the
@@ -379,10 +376,6 @@ func (f *fakeApplier) DryRun(_ context.Context, endpoint string, config []byte) 
 	f.endpoints = append(f.endpoints, endpoint)
 	f.dryRunConfigs = append(f.dryRunConfigs, string(config))
 
-	if f.refuses != "" {
-		return ApplyStatus{}, errors.New(f.refuses)
-	}
-
 	if f.immediateRefusal {
 		refusal := grpcstatus.Error(grpccodes.InvalidArgument, "this config change can't be applied in immediate mode")
 
@@ -657,6 +650,15 @@ func canUpdateRequest(current, desired runtime.RawExtension, infraImage string, 
 			BootstrapConfig:       desired,
 		},
 	}
+}
+
+// expectHookFailure checks a hook that failed: Cluster API retries it, while a refusal would roll the Machine out.
+func expectHookFailure(g *GomegaWithT, resp *runtimehooksv1.CanUpdateMachineResponse, applier *fakeApplier) {
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(resp.BootstrapConfigPatch.Patch).To(BeEmpty())
+	g.Expect(resp.MachinePatch.Patch).To(BeEmpty())
+	g.Expect(resp.InfrastructureMachinePatch.Patch).To(BeEmpty())
+	g.Expect(applier.dryRunRuns).To(BeZero())
 }
 
 func expectNoInPlaceUpdate(g *GomegaWithT, resp *runtimehooksv1.CanUpdateMachineResponse, applier *fakeApplier) {
