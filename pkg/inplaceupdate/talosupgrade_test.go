@@ -136,14 +136,20 @@ func TestDecideUpgrade(t *testing.T) {
 			node:      TalosImage{Version: "v1.14.4"},
 			upgrade:   upgrade{InPlace: false, Reason: `the installer "factory.talos.dev/installer" cannot be compared with the image the node runs`},
 		},
-		{
-			installer: installer{Repository: "factory.talos.dev/installer", Schematic: "bbbbbbbb", Version: "v1.14.4"},
-			node:      TalosImage{},
-			upgrade:   upgrade{InPlace: false, Reason: "the machine does not report the Talos version it runs"},
-		},
 	} {
-		g.Expect(decideUpgrade(test.node, test.installer)).To(Equal(test.upgrade), test.installer.Repository)
+		decision, err := decideUpgrade(test.node, test.installer)
+		g.Expect(err).NotTo(HaveOccurred(), test.installer.Repository)
+		g.Expect(decision).To(Equal(test.upgrade), test.installer.Repository)
 	}
+}
+
+// TestDecideUpgradeFailsForANodeWithoutATalosVersion checks that a node that answers without a Talos
+// version is an error and not a reason to give the machine a new host.
+func TestDecideUpgradeFailsForANodeWithoutATalosVersion(t *testing.T) {
+	g := NewWithT(t)
+
+	_, err := decideUpgrade(TalosImage{}, installer{Repository: "factory.talos.dev/installer", Schematic: "bbbbbbbb", Version: "v1.14.4"})
+	g.Expect(err).To(MatchError(ContainSubstring("does not report the Talos version it runs")))
 }
 
 // TestWithInstallerOfAGeneratedInstallBlock checks that withInstaller swaps the image of an install

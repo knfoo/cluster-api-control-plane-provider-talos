@@ -94,6 +94,8 @@ type fakeApplier struct {
 	// imageError makes the fake node fail to report its Talos image, the way a node that does not
 	// answer the Talos API does.
 	imageError error
+	// imageErrors does the same for the node at one Talos endpoint only.
+	imageErrors map[string]error
 	// stage is the stage of the boot process the fake node reports, which the machine status of a
 	// node installing a Talos upgrade names.
 	stage machineruntime.MachineStage
@@ -171,9 +173,13 @@ func (f *fakeApplier) NodeStatus(_ context.Context, endpoint string) (NodeStatus
 	return f.node, nil
 }
 
-func (f *fakeApplier) TalosImage(_ context.Context, _ string) (TalosImage, error) {
+func (f *fakeApplier) TalosImage(_ context.Context, endpoint string) (TalosImage, error) {
 	if f.imageError != nil {
 		return TalosImage{}, f.imageError
+	}
+
+	if err := f.imageErrors[endpoint]; err != nil {
+		return TalosImage{}, err
 	}
 
 	return f.image, nil
@@ -718,6 +724,7 @@ func TestCanUpdateMachineConfigPatches(t *testing.T) {
 func TestCanUpdateMachineNoPatchForRebootRequired(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.15.0"}
 	handler := fakeHandler(applier, clusterMetadata())
 
 	resp := &runtimehooksv1.CanUpdateMachineResponse{}
@@ -1542,6 +1549,30 @@ func TestUpdateMachineRebootsTheNodeAfterTheInstallFinished(t *testing.T) {
 	g.Expect(applier.reboots).To(Equal(1))
 }
 
+// TestUpdateMachineFailsForANodeWithoutATalosVersion checks that a node that answers without a Talos
+// version fails the update: nothing is applied or installed on a node whose image is not known.
+func TestUpdateMachineFailsForANodeWithoutATalosVersion(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.UpdateMachineResponse{}
+	handler.UpdateMachine(context.Background(), &runtimehooksv1.UpdateMachineRequest{
+		Desired: runtimehooksv1.UpdateMachineRequestObjects{
+			Machine:               machine("control-plane-1", "v1.33.1"),
+			InfrastructureMachine: infraMachine("talos-image"),
+			BootstrapConfig:       talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		},
+	}, resp)
+
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
+	g.Expect(resp.Message).To(ContainSubstring("does not report the Talos version it runs"))
+	g.Expect(resp.Message).NotTo(ContainSubstring("needs a reboot"), "what the node runs is not known, so nothing says it needs a reboot")
+	g.Expect(applier.applyRuns).To(BeZero())
+	g.Expect(applier.upgrades).To(BeEmpty())
+}
+
 // TestUpdateMachineWaitsForANodeThatDoesNotAnswer checks that a node that does not report its Talos
 // state keeps the installer update in progress with RetryAfterSeconds.
 func TestUpdateMachineWaitsForANodeThatDoesNotAnswer(t *testing.T) {
@@ -1888,6 +1919,7 @@ func TestCanUpdateMachineRendersStrategicPatches(t *testing.T) {
 func TestCanUpdateMachineRolloutForRebootRequiredRender(t *testing.T) {
 	g := NewWithT(t)
 	applier := newFakeApplier()
+	applier.image = TalosImage{Version: "v1.15.0"}
 	handler := fakeHandler(applier, clusterMetadata())
 
 	current := generatedConfig([]string{hostnamePatch}, map[string]string{"hostname": "control-plane-1"})
@@ -2241,9 +2273,10 @@ func TestPlanInPlaceUpdatePlansAnInstallChangeWithTheInstallerTheNodeRuns(t *tes
 	g.Expect(string(plan.config)).To(ContainSubstring("factory.talos.dev/installer/aaaaaaaa:v1.14.4"))
 }
 
-// TestPlanInPlaceUpdateRefusesAnInstallerChangeForANodeThatDoesNotAnswer checks that an installer
-// change on a node that cannot report its Talos image is refused, since it cannot be decided.
-func TestPlanInPlaceUpdateRefusesAnInstallerChangeForANodeThatDoesNotAnswer(t *testing.T) {
+// TestPlanInPlaceUpdateFailsAnInstallerChangeForANodeThatDoesNotAnswer checks that an installer
+// change on a node that cannot report its Talos image is an error, which Cluster API retries: a
+// refusal would replace the machine.
+func TestPlanInPlaceUpdateFailsAnInstallerChangeForANodeThatDoesNotAnswer(t *testing.T) {
 	g := NewWithT(t)
 
 	applier := newFakeApplier()
@@ -2256,9 +2289,48 @@ func TestPlanInPlaceUpdateRefusesAnInstallerChangeForANodeThatDoesNotAnswer(t *t
 		machine("control-plane-1", "v1.33.1"),
 		machine("control-plane-1", "v1.33.1"),
 	)
-	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(err).To(MatchError(ContainSubstring("connection refused")))
+	g.Expect(plan).To(Equal(inPlacePlan{}))
+}
 
-	g.Expect(plan.reason).To(ContainSubstring("does not report the image it runs"))
+// TestCanUpdateMachineFailsAnInstallerChangeForANodeThatDoesNotAnswer checks the answer of the hook
+// to an installer change on a node that cannot report its Talos image: Failure with no patch, which
+// keeps the control plane from replacing the machine.
+func TestCanUpdateMachineFailsAnInstallerChangeForANodeThatDoesNotAnswer(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.imageError = errors.New("connection refused while reading the Talos version of 10.0.0.1")
+	handler := fakeHandler(applier, clusterMetadata())
+
+	resp := &runtimehooksv1.CanUpdateMachineResponse{}
+	handler.CanUpdateMachine(context.Background(), canUpdateRequest(
+		talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")),
+		talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.5")),
+		"talos-image", "v1.33.1", "v1.33.1"), resp)
+
+	expectHookFailure(g, resp, applier)
+	g.Expect(resp.Message).To(ContainSubstring("connection refused"))
+}
+
+// TestPlanInPlaceUpdateRefusesAnInstallerNoNodeInstallsInPlaceWithoutAskingTheNode checks that an
+// installer that is never installed in place, here one without a Talos version, is refused without
+// the node: a node that does not answer must not hold up the rollout that replaces it.
+func TestPlanInPlaceUpdateRefusesAnInstallerNoNodeInstallsInPlaceWithoutAskingTheNode(t *testing.T) {
+	g := NewWithT(t)
+
+	applier := newFakeApplier()
+	applier.imageError = errors.New("connection refused while reading the Talos version of 10.0.0.1")
+	handler := fakeHandler(applier, clusterMetadata())
+
+	plan, err := handler.planInPlaceUpdate(context.Background(),
+		talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")),
+		talosConfig("talosconfig-1", installerConfig("aaaaaaaa", "latest")),
+		machine("control-plane-1", "v1.33.1"),
+		machine("control-plane-1", "v1.33.1"),
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(plan.reason).To(ContainSubstring("has no Talos version"))
 }
 
 // TestCanUpdateMachineDryRunForExtensionDocumentChange checks that a change to a machine

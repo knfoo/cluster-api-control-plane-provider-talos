@@ -372,7 +372,10 @@ func (h *Handler) updateMachine(ctx context.Context, req *runtimehooksv1.UpdateM
 			return nil
 		}
 
-		decision := decideUpgrade(state.Image, parseInstaller(installer))
+		decision, err := decideUpgrade(state.Image, parseInstaller(installer))
+		if err != nil {
+			return errors.Wrapf(err, "deciding the Talos installer of %q", machine)
+		}
 
 		if !decision.InPlace && !nodeRunsInstaller(state.Image, installer) {
 			return errors.Errorf("Talos needs a reboot to apply the installer of machine %q: %s", machine, decision.Reason)
@@ -801,6 +804,14 @@ func (h *Handler) installerUpgrade(ctx context.Context, config []byte, machine c
 		return upgrade{}, err
 	}
 
+	desired := parseInstaller(reference)
+
+	// Refused without the node. Every other refusal compares with what the node runs, so a node
+	// that does not answer holds it up.
+	if _, reason := desired.talosVersion(); reason != "" {
+		return upgrade{Reason: reason}, nil
+	}
+
 	endpoint, applier, err := h.node(ctx, machine)
 	if err != nil {
 		return upgrade{}, err
@@ -811,7 +822,7 @@ func (h *Handler) installerUpgrade(ctx context.Context, config []byte, machine c
 		return upgrade{}, err
 	}
 
-	return decideUpgrade(node, parseInstaller(reference)), nil
+	return decideUpgrade(node, desired)
 }
 
 // inPlacePlan is what the pipeline the CanUpdate hooks share computes for a request.
@@ -849,8 +860,9 @@ type inPlacePlan struct {
 //
 // The machine configuration of a TalosConfig is not its spec: it is the base configuration with the
 // configuration and strategic patches applied. A configuration the hooks cannot render, or not yet,
-// is an error: Cluster API caches a refusal and replaces the Machines, which reprovisions their hosts,
-// while it retries a failed hook.
+// and an installer change on a node that does not report the Talos image it runs are errors: Cluster
+// API caches a refusal and replaces the Machines, which reprovisions their hosts, while it retries a
+// failed hook.
 func (h *Handler) planInPlaceUpdate(
 	ctx context.Context,
 	current, desired runtime.RawExtension,
@@ -910,9 +922,7 @@ func (h *Handler) planInPlaceUpdate(
 	if currentInstaller != desiredInstaller {
 		decision, err := h.installerUpgrade(ctx, desiredConfig, desiredMachine)
 		if err != nil {
-			h.log.Info("the Talos image of the machine cannot be read, so its installer change is not decided", "machine", desiredMachine.Name, "error", err.Error())
-
-			return inPlacePlan{reason: fmt.Sprintf("the Talos installer changes to %q and the machine does not report the image it runs", desiredInstaller)}, nil
+			return inPlacePlan{}, errors.Wrapf(err, "deciding the change of the Talos installer of machine %q to %q", desiredMachine.Name, desiredInstaller)
 		}
 
 		if decision.InPlace {

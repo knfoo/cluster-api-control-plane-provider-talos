@@ -367,18 +367,34 @@ func TestCanUpdateMachineSetNoPatchForRolloutChanges(t *testing.T) {
 		infraTemplate   runtime.RawExtension
 		version         string
 		desiredVersion  string
+		// reboot makes the node answer the DryRun with a reboot requirement.
+		reboot bool
+		// noSchematic is a node that was not booted from an Image Factory image.
+		noSchematic bool
 	}{
-		{name: "a reboot required machine configuration change", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", rebootConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
+		{name: "a reboot required machine configuration change", reboot: true, currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", rebootConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "a Talos installer of the next minor version", currentTemplate: talosConfigTemplate("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")), desiredTemplate: talosConfigTemplate("talosconfig-2", installerConfig("aaaaaaaa", "v1.15.0")), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "a Talos installer older than the one the set runs", currentTemplate: talosConfigTemplate("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")), desiredTemplate: talosConfigTemplate("talosconfig-2", installerConfig("aaaaaaaa", "v1.14.3")), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
-		{name: "a Talos installer together with the install disk", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", installDiskConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
+		{name: "an Image Factory installer for a node that has no schematic", noSchematic: true, currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", installDiskConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "a Talos version change", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplateRaw("talosconfig-2", map[string]any{"talosVersion": "v1.15.0", "data": baseConfig}), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "an infrastructure machine template change", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", baseConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image-2"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 		{name: "a Kubernetes version jump of two minor versions", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", baseConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.35.0"},
 		{name: "no change at all", currentTemplate: talosConfigTemplate("talosconfig-1", baseConfig), desiredTemplate: talosConfigTemplate("talosconfig-2", baseConfig), infraTemplate: infraMachineTemplate("infra-template", "talos-image"), version: "v1.33.1", desiredVersion: "v1.33.1"},
 	} {
 		applier := newFakeApplier()
-		handler := fakeHandler(applier, clusterMetadata())
+		applier.image = TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+		applier.alwaysReboot = test.reboot
+
+		if test.noSchematic {
+			applier.image.Schematic = ""
+		}
+
+		handler := fakeHandler(applier, &machineSetNodes{
+			fakeMetadata: clusterMetadata(),
+			machines: []machineSetNode{
+				{name: "worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+			},
+		})
 
 		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
 		handler.CanUpdateMachineSet(context.Background(), canUpdateMachineSetRequest(
@@ -389,7 +405,7 @@ func TestCanUpdateMachineSetNoPatchForRolloutChanges(t *testing.T) {
 			test.infraTemplate,
 		), resp)
 
-		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), test.name)
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), "%s: %s", test.name, resp.Message)
 		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty(), "%s: the bootstrap config template must not be patched", test.name)
 		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), "%s: the machine set must not be patched", test.name)
 		g.Expect(resp.InfrastructureMachineTemplatePatch.Patch).To(BeEmpty(), "%s: the infrastructure machine template is never patched", test.name)
@@ -971,6 +987,60 @@ func TestCanUpdateMachineSetFailsForAnUnreachableNodeInsideTheHookTimeout(t *tes
 	g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty())
 	g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty())
 	g.Expect(ctx.Err()).To(BeNil(), "the hook answered while the caller was still waiting for it")
+}
+
+// TestCanUpdateMachineSetFailsForAnInstallerChangeANodeDoesNotDecide checks that an installer change
+// fails the hook while one node of the machine set does not report the Talos image it runs. A
+// refusal would be cached by Cluster API, which then replaces every Machine of the set.
+func TestCanUpdateMachineSetFailsForAnInstallerChangeANodeDoesNotDecide(t *testing.T) {
+	g := NewWithT(t)
+
+	healthy := TalosImage{Version: "v1.14.4", Schematic: "aaaaaaaa"}
+
+	unreachable := newFakeApplier()
+	unreachable.image = healthy
+	unreachable.imageErrors = map[string]error{"10.0.0.6": errors.New("connection refused while reading the Talos version of 10.0.0.6")}
+
+	noVersion := newFakeApplier()
+
+	for _, test := range []struct {
+		name    string
+		applier Applier
+		message string
+	}{
+		{name: "a node that cannot be reached", applier: unreachable, message: "connection refused"},
+		{name: "a node that answers nothing until the deadline of the hook", applier: silentApplier{}, message: "did not answer"},
+		{name: "a node that reports no Talos version", applier: noVersion, message: "does not report the Talos version it runs"},
+	} {
+		handler := fakeHandler(test.applier, &machineSetNodes{
+			fakeMetadata: clusterMetadata(),
+			machines: []machineSetNode{
+				{name: "worker-1", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.5"}}},
+				{name: "worker-2", addresses: []clusterv1.MachineAddress{{Type: clusterv1.MachineInternalIP, Address: "10.0.0.6"}}},
+			},
+		})
+
+		// A hook call carries the timeout of its registration as the deadline of its context; a
+		// shorter one than the default keeps the silent node quick.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+
+		resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
+		handler.CanUpdateMachineSet(ctx, canUpdateMachineSetRequest(
+			workerMachineSet("workers", "v1.33.1", "talosconfig-1"),
+			workerMachineSet("workers", "v1.33.1", "talosconfig-2"),
+			talosConfigTemplate("talosconfig-1", installerConfig("aaaaaaaa", "v1.14.4")),
+			talosConfigTemplate("talosconfig-2", installerConfig("aaaaaaaa", "v1.14.5")),
+			infraMachineTemplate("infra-template", "talos-image"),
+		), resp)
+
+		g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure), test.name)
+		g.Expect(resp.Message).To(ContainSubstring(test.message), test.name)
+		g.Expect(resp.BootstrapConfigTemplatePatch.Patch).To(BeEmpty(), test.name)
+		g.Expect(resp.MachineSetPatch.Patch).To(BeEmpty(), test.name)
+		g.Expect(ctx.Err()).To(BeNil(), "%s: the hook answered while the caller was still waiting for it", test.name)
+
+		cancel()
+	}
 }
 
 // metadataTagPatch is the strategic patch of a Metal3/CAPM3 TalosConfigTemplate: the hostname of the

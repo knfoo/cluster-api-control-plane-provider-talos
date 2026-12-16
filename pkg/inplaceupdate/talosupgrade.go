@@ -121,49 +121,62 @@ func tagVersion(tag string) string {
 	return tag
 }
 
+// talosVersion returns the Talos version the installer installs, or why no node installs it in place,
+// whatever the node runs.
+func (i installer) talosVersion() (*version.Version, string) {
+	if i.Repository == "" {
+		return nil, "the machine configuration names no Talos installer"
+	}
+
+	talos, err := version.Parse(i.Version)
+	if err != nil {
+		return nil, fmt.Sprintf("the installer %q has no Talos version", i.Repository)
+	}
+
+	return talos, ""
+}
+
 // decideUpgrade compares the installer the machine configuration names with the Talos version and
 // the Image Factory schematic the node runs: a newer patch of the node's minor version, or the
 // node's version from another schematic, is an in-place upgrade. Anything else needs a new host.
-func decideUpgrade(node TalosImage, desired installer) upgrade {
-	if desired.Repository == "" {
-		return upgrade{Reason: "the machine configuration names no Talos installer"}
+// A node that reports no Talos version is an error: what it runs is not known, so nothing says it
+// needs a new host.
+func decideUpgrade(node TalosImage, desired installer) (upgrade, error) {
+	desiredVersion, reason := desired.talosVersion()
+	if reason != "" {
+		return upgrade{Reason: reason}, nil
 	}
 
 	if node.Version == "" {
-		return upgrade{Reason: "the machine does not report the Talos version it runs"}
+		return upgrade{}, errors.New("the machine does not report the Talos version it runs")
 	}
 
 	nodeVersion, err := version.Parse(node.Version)
 	if err != nil {
-		return upgrade{Reason: fmt.Sprintf("the Talos version %q the machine runs is not a Talos version", node.Version)}
-	}
-
-	desiredVersion, err := version.Parse(desired.Version)
-	if err != nil {
-		return upgrade{Reason: fmt.Sprintf("the installer %q has no Talos version", desired.Repository)}
+		return upgrade{Reason: fmt.Sprintf("the Talos version %q the machine runs is not a Talos version", node.Version)}, nil
 	}
 
 	if nodeVersion.Major() != desiredVersion.Major() || nodeVersion.Minor() != desiredVersion.Minor() {
-		return upgrade{Reason: "the Talos minor version changes"}
+		return upgrade{Reason: "the Talos minor version changes"}, nil
 	}
 
 	if nodeVersion.Patch() < desiredVersion.Patch() {
-		return upgrade{InPlace: true, Reason: fmt.Sprintf("the Talos installer changes from %s to %s", node.Version, desired.Version)}
+		return upgrade{InPlace: true, Reason: fmt.Sprintf("the Talos installer changes from %s to %s", node.Version, desired.Version)}, nil
 	}
 
 	if nodeVersion.Patch() > desiredVersion.Patch() {
-		return upgrade{Reason: fmt.Sprintf("the Talos installer changes from %s to %s", node.Version, desired.Version)}
+		return upgrade{Reason: fmt.Sprintf("the Talos installer changes from %s to %s", node.Version, desired.Version)}, nil
 	}
 
 	if node.Schematic != desired.Schematic {
 		if node.Schematic == "" || desired.Schematic == "" {
-			return upgrade{Reason: fmt.Sprintf("the installer %q cannot be compared with the image the node runs", desired.Repository)}
+			return upgrade{Reason: fmt.Sprintf("the installer %q cannot be compared with the image the node runs", desired.Repository)}, nil
 		}
 
-		return upgrade{InPlace: true, Reason: fmt.Sprintf("the Talos installer changes from schematic %s to %s", node.Schematic, desired.Schematic)}
+		return upgrade{InPlace: true, Reason: fmt.Sprintf("the Talos installer changes from schematic %s to %s", node.Schematic, desired.Schematic)}, nil
 	}
 
-	return upgrade{Running: true, Reason: "the Talos installer does not change"}
+	return upgrade{Running: true, Reason: "the Talos installer does not change"}, nil
 }
 
 // unsetBlock is true when an installer block sets nothing. Talos writes the optional settings
