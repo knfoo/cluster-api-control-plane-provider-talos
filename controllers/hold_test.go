@@ -6,6 +6,7 @@ package controllers
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -224,6 +225,117 @@ func TestUpgradeControlPlaneHoldsMachinesWithPreUpdateHook(t *testing.T) {
 				node := &corev1.Node{}
 				g.Expect(c.Get(ctx, client.ObjectKey{Name: "node-" + name}, node)).To(Succeed(), "the node of a held Machine is not deleted")
 			}
+		})
+	}
+}
+
+// TestUpgradeControlPlaneCreatesAMissingReplicaWhileMachinesAreHeld checks that a rolling update creates a
+// missing replica although every Machine that is left is held by a pre-update hook, and that it still waits
+// for the hooks before it surges.
+func TestUpgradeControlPlaneCreatesAMissingReplicaWhileMachinesAreHeld(t *testing.T) {
+	tests := []struct {
+		name        string
+		machines    []string
+		wantScaleUp bool
+	}{
+		{
+			name:        "create the third Machine when the two that are left are held",
+			machines:    []string{"cp-1", "cp-2"},
+			wantScaleUp: true,
+		},
+		{
+			name:     "do not surge when all three Machines are held",
+			machines: []string{"cp-1", "cp-2", "cp-3"},
+		},
+	}
+
+	identity, err := newFakeTalosIdentity()
+	if err != nil {
+		t.Fatalf("failed to create the fake Talos certificates: %v", err)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			utilfeature.SetFeatureGateDuringTest(t, feature.Gates, feature.InPlaceUpdates, true)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			tcp := &controlplanev1.TalosControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "cp",
+					Namespace: metav1.NamespaceDefault,
+					Labels:    map[string]string{"cluster.x-k8s.io/cluster-name": "test-cluster"},
+				},
+				Spec: controlplanev1.TalosControlPlaneSpec{
+					Version:  currentVersion,
+					Replicas: ptr.To[int32](3),
+					MachineTemplate: controlplanev1.TalosControlPlaneMachineTemplate{
+						Spec: controlplanev1.TalosControlPlaneMachineTemplateSpec{
+							InfrastructureRef: clusterv1.ContractVersionedObjectReference{
+								APIGroup: "infrastructure.cluster.x-k8s.io",
+								Kind:     inPlaceInfraTemplateKind,
+								Name:     "infra-machine-template",
+							},
+						},
+					},
+					RolloutStrategy: &controlplanev1.RolloutStrategy{
+						Type:          controlplanev1.RollingUpdateStrategyType,
+						RollingUpdate: &controlplanev1.RollingUpdate{MaxSurge: ptr.To(intstr.FromInt(1))},
+					},
+				},
+			}
+
+			cluster, controlPlane, _, err := guardControlPlane(ctx, tcp, identity, nil)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			for name, machine := range controlPlane.Machines {
+				if !slices.Contains(tt.machines, name) {
+					delete(controlPlane.Machines, name)
+
+					continue
+				}
+
+				machine.Annotations = map[string]string{
+					inplaceupdate.PreUpdateHookAnnotationPrefix + "/maintenance-window": "",
+				}
+			}
+
+			g.Expect(controlPlane.MachinesNeedingRollout().Names()).To(ConsistOf(tt.machines))
+
+			scheme := runtime.NewScheme()
+			g.Expect(clientgoscheme.AddToScheme(scheme)).To(Succeed())
+			g.Expect(clusterv1.AddToScheme(scheme)).To(Succeed())
+			g.Expect(controlplanev1.AddToScheme(scheme)).To(Succeed())
+
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, tcp).Build()
+
+			r := &TalosControlPlaneReconciler{Client: c, APIReader: c, Log: logr.Discard()}
+
+			// No infrastructure template exists, so no Machine is created: the test reads which way the
+			// rollout went from the conditions.
+			result, err := r.upgradeControlPlane(ctx, cluster, tcp, controlPlane, controlPlane.MachinesNeedingRollout())
+
+			resized := conditions.Get(tcp, controlplanev1.ResizedCondition)
+			waiting := conditions.Get(tcp, controlplanev1.MachinesSpecUpToDateCondition)
+
+			g.Expect(err).ToNot(HaveOccurred())
+
+			if tt.wantScaleUp {
+				g.Expect(resized).NotTo(BeNil())
+				g.Expect(resized.Reason).To(Equal(controlplanev1.ScalingUpReason))
+				g.Expect(resized.Message).To(Equal("Scaling up control plane to 3 replicas (actual 2)"))
+				g.Expect(waiting).To(BeNil(), "the rollout does not wait for the pre-update hooks")
+
+				return
+			}
+
+			g.Expect(result.RequeueAfter).To(Equal(preUpdateHookRequeue))
+			g.Expect(resized).To(BeNil(), "no Machine is surged")
+			g.Expect(waiting).NotTo(BeNil())
+			g.Expect(waiting.Message).To(Equal("Waiting for the pre-update hooks of machines cp-1, cp-2, cp-3"))
 		})
 	}
 }

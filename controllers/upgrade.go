@@ -43,6 +43,12 @@ func (r *TalosControlPlaneReconciler) upgradeControlPlane(
 
 	switch tcp.Spec.RolloutStrategy.Type {
 	case controlplanev1.RollingUpdateStrategyType:
+		// A missing replica is created before the rollout goes on. The hooks that hold the Machines that
+		// are left can wait for the control plane to be whole, so waiting for them first can wait forever.
+		if int32(controlPlane.Machines.Len()) < tcp.Spec.GetReplicas() {
+			return r.scaleUpControlPlane(ctx, cluster, tcp, controlPlane)
+		}
+
 		// A held Machine is neither updated in place nor rolled out: the rollout goes on with the other
 		// Machines and waits once only held ones are left, before it surges a Machine it could not use.
 		if held := machinesRequireUpgrade.Filter(hasPreUpdateHook); held.Len() > 0 {
